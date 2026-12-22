@@ -25,6 +25,37 @@ Previous `v1` and `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB` baselines are retained 
 - **Bits / codebooks:** routed experts L2-38 4-bit `mul24`, L0/L1/L39 6-bit `mul24`; shared experts 6-bit `mul24`; GDN / attention / indexer / `lm_head` / vision 6-bit `mul1`; MTP 4-bit `mul1`; host n-gram K=4 `mul1`.
 - **Calibration (`v2`):** leakage-free Qwen4-native chat/tool-calling set (`cal_v2`, 96/384 rows, `0` 32-token content hits against all 4 holdouts).
 
+## Download
+
+```bash
+# 1. Quantized checkpoint (v2, 31.8 GB total: 21.14 GB GPU shards + 10.56 GB host-RAM n-gram table)
+hf download slybase/Qwen4-35B-A3B-EXL3-4bpw-v2 \
+  --revision 8a864aa2b883999ac52684b6028a540a83996b84 \
+  --local-dir /path/to/qwen4-v2
+
+# 2. DFlash2 drafter (4-bit)
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
+  --local-dir /path/to/Qwen4-35B-A3B-Dflash2
+
+# 3. Chat template (not included in the v2 repo)
+hf download Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja \
+  --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 \
+  --local-dir /path/to/qwen4-bf16-files
+
+# 4. Optional, only if serving with --vision: download BF16 index + the 4 shards containing model.visual.*
+hf download Qwen/Qwen4-35B-A3B \
+  --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 \
+  --include model.safetensors.index.json \
+  --include model-00011-of-00033.safetensors \
+  --include model-00031-of-00033.safetensors \
+  --include model-00032-of-00033.safetensors \
+  --include model-00033-of-00033.safetensors \
+  --local-dir /path/to/qwen4-bf16-files
+```
+
+Note on `config.json`: `quantization_config.codebook` shows `"mul1"` because that is the global `exllamav3` default; routed and shared experts carry per-tensor `mul24` codebook markers, which `SlyBase/TensorFold@qwen4-exl3-mul24` detects automatically.
+
 ## Build and serve
 
 ```bash
@@ -36,11 +67,19 @@ LD_LIBRARY_PATH=/opt/rocm/core-10.2/lib \
 TF_R1_HEADREF=1 TF_R1_F1=1 TF_R1_PREMAP=1 TF_R1_VCACHE=enc \
 ./zig-out/native-hip/bin/tensorfold-native serve /path/to/qwen4-v2-serving-dir \
   --name qwen4-v2 --alias qwen4 \
-  --chat-template /path/to/qwen4-v2-serving-dir/chat_template.jinja \
+  --chat-template /path/to/qwen4-bf16-files/tokenizer-compat/chat_template.jinja \
   --context 262144 --parallel 4 --prompt-cache-gib 6 \
   --drafter /path/to/Qwen4-35B-A3B-Dflash2 --drafter-bits 4 \
   --policy exl3_int8=on,hc_i8=on,head_screen=on \
   --no-update-check --host 0.0.0.0 --port 8080 --vision
+```
+
+Quick smoke check after startup:
+
+```bash
+curl -sf http://127.0.0.1:8080/health && echo
+curl -sf http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":16}'
 ```
 
 Notes:
@@ -57,19 +96,49 @@ Notes:
 The `10.56 GB` (`9.84 GiB`) n-gram table is memory-mapped on every prompt token. On hosts with tight RAM or ZFS:
 - `pread` read-ahead fills ZFS ARC instead of the mmap page cache.
 - Loading model weights can evict a pre-start `cat` of the table.
-- Use [`tools/ngram-pin.py`](tools/ngram-pin.py) (or a systemd `ngram-pin.service` keeping `VmLck` resident) or run [`tools/ngram-warm.py`](tools/ngram-warm.py) after startup so the n-gram table stays hot in RAM (`100%` `mincore`), avoiding major page faults on new prompts.
+- Use [`tools/ngram-pin.py`](tools/ngram-pin.py) (requires `LimitMEMLOCK=infinity`, and `lxc.prlimit.memlock: unlimited` on unprivileged LXC) or run [`tools/ngram-warm.py`](tools/ngram-warm.py) after startup so the table stays hot in RAM (`100%` `mincore`), avoiding major page faults on new prompts:
+
+```ini
+# /etc/systemd/system/ngram-pin.service
+[Unit]
+Description=Pin TensorFold n-gram table in RAM
+After=local-fs.target
+Before=tensorfold.service
+
+[Service]
+Type=simple
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-200
+ExecStart=/usr/bin/python3 -I /path/to/tools/ngram-pin.py /path/to/qwen4-v2/ngram_embedding.safetensors
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Or warm after the server reports ready (e.g. `ExecStartPost=-` in `tensorfold.service`):
+
+```bash
+python3 -I tools/ngram-warm.py http://127.0.0.1:8080 /path/to/qwen4-v2/ngram_embedding.safetensors
+```
 
 ### Vision (`--vision`) requires BF16 vision splice
 
-The published Hugging Face `v2` (and `v1`) checkpoint stores `model.visual.*` as 6-bit EXL3 `mul1` (`987` tensors; `659/659` FP tensors finite in `exllamav3` v1.7.4). TensorFold's HIP `--vision` path expects unquantized BF16 vision weights in shard 3 and rejects quantized `f16` patch embeddings at startup (`UnexpectedTensor: expected bf16`).
+The published Hugging Face `v2` (and `v1`) checkpoint stores `model.visual.*` as 6-bit EXL3 `mul1` (`987` tensors in shard 3; `659/659` FP tensors finite in `exllamav3` v1.7.4). TensorFold's HIP `--vision` path expects unquantized BF16 vision weights and rejects quantized `f16` patch embeddings at startup (`UnexpectedTensor: expected bf16`).
 
-To serve with `--vision`, create a serving directory that symlinks shards 1-2, `ngram_embedding.safetensors`, and config/tokenizer files from the HF `v2` checkpoint, and splices `model.visual.*` from BF16 base [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (`c93e56b8`) shard 3:
-- Non-`model.visual.*` tensors from `v2` shard 3: `21,822` tensors (`3,751,652,300` bytes).
-- `model.visual.*` BF16 tensors from base shard 3: `333` tensors (`893,142,496` bytes), replacing the `987` EXL3 6-bit vision tensors.
-- Resulting shard 3: `22,155` tensors (`4,647,666,596` bytes).
-- Update `model.safetensors.index.json` `weight_map` to match all `128,018` tensors across shards 1-3.
+In `Qwen/Qwen4-35B-A3B` (`c93e56b8`), the `333` BF16 `model.visual.*` tensors span four shards (`00011`: `7`, `00031`: `56`, `00032`: `143`, `00033`: `127`). Use the stdlib-only helper [`tools/splice-vision.py`](tools/splice-vision.py) to symlink all unchanged files from `v2` and build a spliced shard 3 + updated `model.safetensors.index.json`:
 
-If you omit `--vision`, you can serve the Hugging Face `v2` directory directly without splicing.
+```bash
+python3 tools/splice-vision.py \
+  --quant-dir /path/to/qwen4-v2 \
+  --bf16-dir /path/to/qwen4-bf16-files \
+  --out-dir /path/to/qwen4-v2-serving-dir
+```
+
+Expected counts for `v2`: `21,822` kept tensors + `333` BF16 `model.visual.*` tensors = `22,155` tensors in shard 3 (`4,647,666,596` bytes), and `128,018` tensors total across shards 1-3 (`128,672 - 987 + 333`).
+
+If you omit `--vision`, serve `/path/to/qwen4-v2` directly without downloading the BF16 shards or running `splice-vision.py`.
 
 ## Quality
 
@@ -135,7 +204,7 @@ These rows were measured on earlier engine revisions and benchmark profiles and 
 
 ## Repository layout
 
-This public repository intentionally contains only the current serving recipe and host memory helper scripts (`tools/ngram-pin.py`, `tools/ngram-warm.py`). The canonical engine patch series and `TF_R1_*` runtime flags live in [`SlyBase/TensorFold@qwen4-exl3-mul24`](https://github.com/SlyBase/TensorFold/tree/qwen4-exl3-mul24).
+This public repository intentionally contains only the current serving recipe and helper scripts (`tools/ngram-pin.py`, `tools/ngram-warm.py`, `tools/splice-vision.py`). The canonical engine patch series and `TF_R1_*` runtime flags live in [`SlyBase/TensorFold@qwen4-exl3-mul24`](https://github.com/SlyBase/TensorFold/tree/qwen4-exl3-mul24).
 
 ## Known limits
 
