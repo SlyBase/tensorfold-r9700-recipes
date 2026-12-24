@@ -1,0 +1,25 @@
+From e56c7bdeb8baf6d13f6748f93acef25d6f41231a Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 10:45:55 +0000
+Subject: [PATCH] hip:fix-readyOptions-window-type-i64
+
+---
+ zig/src/native/hip.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/native/hip.zig b/zig/src/native/hip.zig
+index 90a98106ff..a4fa5959de 100644
+--- a/zig/src/native/hip.zig
++++ b/zig/src/native/hip.zig
+@@ -99,7 +99,7 @@ fn cacheRefused(o: api.Open) ?[]const u8 {
+     return if (o.kv8) kv8_refusal else null;
+ }
+ 
+-fn readyOptions(o: api.Open, window: usize) serve.Options {
++fn readyOptions(o: api.Open, window: i64) serve.Options {
+     return .{
+         .window = @intCast(window),
+         .streams = @max(o.lanes, 1),
+-- 
+2.43.0
+

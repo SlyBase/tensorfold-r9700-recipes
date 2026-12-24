@@ -1,0 +1,368 @@
+From edc8dbdd32e3887f00d96f6d59d4091b2b3199cf Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 10:45:55 +0000
+Subject: [PATCH] muse_glimmer:add-batched-multi-stream-forwardBatch
+
+---
+ zig/src/families/muse_glimmer/forward.zig | 168 ++++++++++++++++++++++
+ zig/src/families/muse_glimmer/native.zig  | 115 ++++++++++++++-
+ 2 files changed, 278 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/forward.zig b/zig/src/families/muse_glimmer/forward.zig
+index 48591c3c99..86b80c0954 100644
+--- a/zig/src/families/muse_glimmer/forward.zig
++++ b/zig/src/families/muse_glimmer/forward.zig
+@@ -272,6 +272,159 @@ pub fn forwardOpts(
+     try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, head_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
+ }
+ 
++/// One contiguous token segment for one stream inside a batched multi-stream forward pass.
++pub const BatchSeg = struct {
++    slot: usize,
++    pos0: usize,
++    rows: usize,
++    row_off: usize,
++    tap_skip_rows: usize = 0,
++};
++
++/// Pack per-stream segments into `out` and return total batched rows (checks bounds and slot validity).
++pub fn packBatchSegs(
++    streams: usize,
++    context: usize,
++    slots: []const usize,
++    pos0s: []const usize,
++    row_counts: []const usize,
++    out: []BatchSeg,
++) !usize {
++    if (slots.len == 0 or slots.len != pos0s.len or slots.len != row_counts.len or out.len < slots.len)
++        return error.BadWindow;
++    var off: usize = 0;
++    for (slots, pos0s, row_counts, out[0..slots.len]) |slot, pos0, rows, *dst| {
++        try taps_mod.checkSlot(streams, slot);
++        if (rows == 0) return error.BadWindow;
++        if (pos0 + rows > context) return error.ContextOverflow;
++        dst.* = .{ .slot = slot, .pos0 = pos0, .rows = rows, .row_off = off };
++        off = try std.math.add(usize, off, rows);
++    }
++    return off;
++}
++
++/// Batched multi-stream forward pass: runs all norms, EXL3 projections (QKVg, O, MLP, lm_head),
++/// activations, and softcap ONCE over `total_rows` (1x weight read), iterating per-segment only
++/// for qkNormRope, causalAttn (+ optional kvCommit), and tapRingRow.
++pub fn forwardBatch(
++    o: Ops,
++    w: *const Weights,
++    kv: *const KvCache,
++    ids_dev: u64,
++    segs: []const BatchSeg,
++    total_rows: usize,
++    logits_out: u64,
++    opts: Options,
++) !void {
++    if (segs.len == 0 or total_rows == 0) return error.BadWindow;
++    var check_rows: usize = 0;
++    for (segs) |seg| {
++        try taps_mod.checkSlot(kv.streams, seg.slot);
++        if (seg.rows == 0 or seg.row_off != check_rows) return error.BadWindow;
++        check_rows = try std.math.add(usize, check_rows, seg.rows);
++    }
++    if (check_rows != total_rows) return error.BadWindow;
++
++    const cfg = w.cfg;
++    const h = cfg.hidden;
++    const inter = cfg.intermediate;
++    const q_dim = cfg.heads * cfg.head_dim;
++    const kv_dim = cfg.kv_heads * cfg.head_dim;
++    const eps: f32 = @floatCast(cfg.eps);
++    const post_eps: f32 = @floatCast(cfg.post_eps);
++    const sm_scale = cfg.smScale();
++
++    const res = try o.arena.of(f32, total_rows * h);
++    const norm_bf16 = try o.arena.take(total_rows * h * 2);
++    const att_f32 = try o.arena.of(f32, total_rows * q_dim);
++    const gate_bf16 = try o.arena.take(total_rows * q_dim * 2);
++    const q_rot = try o.arena.of(f32, total_rows * q_dim);
++    const mlp_bf16 = try o.arena.take(total_rows * inter * 2);
++
++    try mgl.embedNorm(o.l, w.embed_tokens, ids_dev, res, total_rows, h, cfg.vocab, eps, o.stream);
++
++    for (w.layers, 0..) |L, i| {
++        const mark = o.arena.mark();
++        defer o.arena.release(mark);
++
++        try mgl.rmsBias1(o.l, res, L.input_norm, norm_bf16, total_rows, h, eps, o.stream);
++        const x_norm: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
++        var qkvg: [4]Tensor = undefined;
++        const qkvg_ps = [_]hip.ops.Projection{ L.q, L.k, L.v, L.g };
++        if (!try hip.ops.exl3.projectGroup(o, x_norm, &qkvg_ps, total_rows, &qkvg)) {
++            qkvg[0] = try hip.ops.exl3.project(o, x_norm, L.q, L.q.exl3.?, total_rows, false);
++            qkvg[1] = try hip.ops.exl3.project(o, x_norm, L.k, L.k.exl3.?, total_rows, false);
++            qkvg[2] = try hip.ops.exl3.project(o, x_norm, L.v, L.v.exl3.?, total_rows, false);
++            qkvg[3] = try hip.ops.exl3.project(o, x_norm, L.g, L.g.exl3.?, total_rows, false);
++        }
++        const q = qkvg[0];
++        const k = qkvg[1];
++        const v = qkvg[2];
++        const g = qkvg[3];
++
++        const lslots = kv.layerSlotCount(i);
++        const win = cfg.windowPast(i);
++        for (segs) |seg| {
++            const seg_mark = o.arena.mark();
++            defer o.arena.release(seg_mark);
++            const q_seg = q.ptr + seg.row_off * q_dim * q.kind.size();
++            const k_seg = k.ptr + seg.row_off * kv_dim * k.kind.size();
++            const v_seg = v.ptr + seg.row_off * kv_dim * v.kind.size();
++            const q_rot_seg = q_rot + seg.row_off * q_dim * 4;
++            const att_seg = att_f32 + seg.row_off * q_dim * 4;
++            const kc = try kv.layerPtrSlot(kv.k, seg.slot, i);
++            const vc = try kv.layerPtrSlot(kv.v, seg.slot, i);
++            const needs_stage = needsSlidingStage(win, seg.rows, seg.pos0, lslots);
++            const k_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
++            const v_stage: u64 = if (needs_stage) try o.arena.take(seg.rows * kv_dim * 2) else 0;
++            try mgl.qkNormRopePos(o.l, q_seg, @backingInt(q.kind), k_seg, @backingInt(k.kind), v_seg, @backingInt(v.kind), q_rot_seg, kc, vc, k_stage, v_stage, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, eps, cfg.ropeTheta(i), win, 0, o.stream);
++            const max_klen = if (win > 0) @min(seg.pos0 + seg.rows, win + 1) else (seg.pos0 + seg.rows);
++            const splits = if (win > 0) 1 else mgl.attnSplits(seg.rows, cfg.heads, max_klen);
++            const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * 2) else 0;
++            const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * seg.rows * cfg.heads * cfg.head_dim) else 0;
++            try mgl.causalAttnPos(o.l, q_rot_seg, kc, vc, k_stage, v_stage, att_seg, part_ml, part_acc, seg.rows, cfg.heads, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, sm_scale, win, splits, 0, o.stream);
++            if (needs_stage) {
++                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, seg.rows, cfg.kv_heads, cfg.head_dim, seg.pos0, lslots, win, 0, o.stream);
++            }
++        }
++        try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, total_rows * q_dim, o.stream);
++
++        const o_in: Tensor = .{ .ptr = gate_bf16, .kind = .bf16 };
++        const attn_out = try hip.ops.exl3.project(o, o_in, L.o, L.o.exl3.?, total_rows, false);
++        try mgl.postNormAdd(o.l, res, attn_out.ptr, @backingInt(attn_out.kind), L.post_attn_norm, total_rows, h, post_eps, o.stream);
++
++        try mgl.rmsBias1(o.l, res, L.pre_ffn_norm, norm_bf16, total_rows, h, eps, o.stream);
++        const ffn_in: Tensor = .{ .ptr = norm_bf16, .kind = .bf16 };
++        var gu: [2]Tensor = undefined;
++        const gu_ps = [_]hip.ops.Projection{ L.mlp_gate, L.mlp_up };
++        if (!try hip.ops.exl3.projectGroup(o, ffn_in, &gu_ps, total_rows, &gu)) {
++            gu[0] = try hip.ops.exl3.project(o, ffn_in, L.mlp_gate, L.mlp_gate.exl3.?, total_rows, false);
++            gu[1] = try hip.ops.exl3.project(o, ffn_in, L.mlp_up, L.mlp_up.exl3.?, total_rows, false);
++        }
++        const mg = gu[0];
++        const mu = gu[1];
++        try mgl.swiglu(o.l, mg.ptr, @backingInt(mg.kind), mu.ptr, @backingInt(mu.kind), mlp_bf16, total_rows * inter, o.stream);
++        const md = try hip.ops.exl3.project(o, .{ .ptr = mlp_bf16, .kind = .bf16 }, L.mlp_down, L.mlp_down.exl3.?, total_rows, false);
++        try mgl.postNormAdd(o.l, res, md.ptr, @backingInt(md.kind), L.post_ffn_norm, total_rows, h, post_eps, o.stream);
++        if (opts.taps) |tr| {
++            if (tr.slotOf(i)) |tap_slot| {
++                for (segs) |seg| {
++                    if (seg.tap_skip_rows < seg.rows) {
++                        const keep_rows = seg.rows - seg.tap_skip_rows;
++                        const res_src = res + (seg.row_off + seg.tap_skip_rows) * h * 4;
++                        const tap_base = try tr.slotBase(seg.slot);
++                        try mgl.tapRingRowPos(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, tap_slot, seg.pos0 + seg.tap_skip_rows, tr.rows, 0, o.stream);
++                    }
++                }
++            }
++        }
++    }
++
++    if (!opts.emit_logits) return;
++    try mgl.rmsPlain(o.l, res, w.final_norm, norm_bf16, total_rows, h, eps, o.stream);
++    const raw_logits = try hip.ops.exl3.project(o, .{ .ptr = norm_bf16, .kind = .bf16 }, w.lm_head, w.lm_head.exl3.?, total_rows, false);
++    try mgl.softcapSlice(o.l, raw_logits.ptr, @backingInt(raw_logits.kind), logits_out, total_rows, w.lm_head.n, cfg.vocab, @floatCast(cfg.out_mult), @floatCast(cfg.softcap), o.stream);
++}
+ test "kvBytes matches Muse-Glimmer-1.5-30B 39xsliding(2048)+13xfull math" {
+     var c: Config = .{
+         .layers = 52,
+@@ -345,3 +498,18 @@ test "resolveSlidingStage keeps pre-wrap decode unstaged to match single-pass so
+     try std.testing.expect(!resolveSlidingStage(2047, 1, 2048, 2048, 0x1000, true));
+     try std.testing.expect(!resolveSlidingStage(0, 16, 165, 2048, 0x1000, true));
+ }
++
++test "packBatchSegs computes contiguous row offsets across active streams and checks bounds" {
++    var segs: [4]BatchSeg = undefined;
++    const total = try packBatchSegs(4, 204800, &.{ 0, 2, 1, 3 }, &.{ 100, 2050, 500, 0 }, &.{ 8, 16, 1, 4 }, &segs);
++    try std.testing.expectEqual(@as(usize, 29), total);
++    try std.testing.expectEqual(@as(usize, 0), segs[0].row_off);
++    try std.testing.expectEqual(@as(usize, 8), segs[1].row_off);
++    try std.testing.expectEqual(@as(usize, 24), segs[2].row_off);
++    try std.testing.expectEqual(@as(usize, 25), segs[3].row_off);
++    try std.testing.expectEqual(@as(usize, 2), segs[1].slot);
++    try std.testing.expectEqual(@as(usize, 2050), segs[1].pos0);
++    try std.testing.expectError(error.BadWindow, packBatchSegs(4, 204800, &.{0}, &.{0}, &.{0}, &segs));
++    try std.testing.expectError(error.InvalidStreamSlot, packBatchSegs(4, 204800, &.{4}, &.{0}, &.{1}, &segs));
++    try std.testing.expectError(error.ContextOverflow, packBatchSegs(4, 100, &.{0}, &.{98}, &.{3}, &segs));
++}
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index 55da4056c5..704fc7a76c 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -159,6 +159,7 @@ const Engine = struct {
+     logits_buf: hip.DeviceBuffer,
+     tok_buf: hip.DeviceBuffer,
+     logits_rows_cap: usize = 1,
++    max_batch_rows: usize = 1,
+     logits_host: []f32 = &.{},
+     context: usize,
+     device_index: i32 = 0,
+@@ -691,10 +692,90 @@ const Engine = struct {
+         return e.tokens_by_handle.get(handle) orelse error.InvalidHandle;
+     }
+ 
++    fn runVerifyBatch(e: *Engine, windows: []const Window, out: []Verified) !bool {
++        const vocab = e.weights.cfg.vocab;
++        const words = (vocab + 31) / 32;
++        var slots: [max_streams]usize = undefined;
++        var pos0s: [max_streams]usize = undefined;
++        var row_counts: [max_streams]usize = undefined;
++        var any_masked = false;
++        var total_rows: usize = 0;
++        for (windows, 0..) |w, wi| {
++            const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
++            const n = w.rows();
++            if (n == 0 or w.positions.len != n or out[wi].sampled.len < n or out[wi].drafts.len < w.tokens.len) return error.BadWindow;
++            if (w.held > 0) return error.HeldDraftsOnTarget;
++            if (w.positions[0] == 0) return error.InvalidPosition;
++            if (w.masks.len != 0 and w.masks.len != n * words) return error.InvalidGrammarMasks;
++            if (!positionsContiguous(w.positions)) return false;
++            if (n > e.logits_rows_cap) return false;
++            const p0: usize = @intCast(w.positions[0] - 1);
++            if (p0 + n > e.context) return error.ContextOverflow;
++            if (w.masks.len > 0) any_masked = true;
++            slots[wi] = slot;
++            pos0s[wi] = p0;
++            row_counts[wi] = n;
++            total_rows += n;
++        }
++        if (total_rows == 0 or total_rows > e.max_batch_rows or total_rows > max_chunk) return false;
++        var segs: [max_streams]fwd.BatchSeg = undefined;
++        const packed_rows = try fwd.packBatchSegs(e.slots.cap, e.context, slots[0..windows.len], pos0s[0..windows.len], row_counts[0..windows.len], segs[0..windows.len]);
++        std.debug.assert(packed_rows == total_rows);
++        var i32_buf: [max_streams * verify_tile_rows]i32 = undefined;
++        for (windows, segs[0..windows.len]) |w, seg| {
++            for (0..seg.rows) |r| {
++                i32_buf[seg.row_off + r] = @intCast(if (r == 0) w.pending else w.tokens[r - 1]);
++            }
++        }
++        if (e.target_graph) |*tg| try tg.beforeRound(e.stream);
++        try e.ids_buf.upload(0, std.mem.sliceAsBytes(i32_buf[0..total_rows]));
++        e.arena.reset();
++        const tap_ptr: ?*const taps_mod.TapRing = if (e.draft_active) (if (e.tap_ring) |*tr| tr else null) else null;
++        try fwd.forwardBatch(e.makeOps(false), &e.weights, &e.kv, e.ids_buf.base(), segs[0..windows.len], total_rows, e.logits_buf.base(), .{ .taps = tap_ptr, .emit_logits = true });
++        e.logits_owner = null;
++        if (e.draft_active) {
++            if (e.tap_ring) |*tr| {
++                for (segs[0..windows.len]) |seg| try tr.noteWrite(seg.slot, seg.pos0, seg.rows);
++            }
++        }
++        if (any_masked) {
++            try e.stream.synchronize();
++            const rows_buf = try e.ensureLogitsHost(total_rows * vocab);
++            try e.logits_buf.download(0, std.mem.sliceAsBytes(rows_buf));
++            if (e.target_graph) |*tg| tg.afterRead();
++            for (windows, segs[0..windows.len], 0..) |w, seg, wi| {
++                for (0..seg.rows) |r| {
++                    const row = rows_buf[(seg.row_off + r) * vocab .. (seg.row_off + r + 1) * vocab];
++                    out[wi].sampled[r] = if (w.masks.len > 0)
++                        try pickAllowedF32(row, w.masks[r * words .. (r + 1) * words])
++                    else
++                        try pickArgmaxF32(row);
++                }
++            }
++        } else {
++            const parts = hip.launches.muse_glimmer.argmaxPartCount(vocab);
++            const part_v: u64 = if (parts > 1) try e.arena.of(f32, total_rows * parts) else 0;
++            const part_i: u64 = if (parts > 1) try e.arena.of(i32, total_rows * parts) else 0;
++            try hip.launches.muse_glimmer.argmaxParts(&e.lib, e.logits_buf.base(), part_v, part_i, e.tok_buf.base(), total_rows, vocab, parts, e.stream.handle);
++            try e.stream.synchronizeSpin();
++            var out_ids: [max_streams * verify_tile_rows]i32 = undefined;
++            try e.tok_buf.download(0, std.mem.sliceAsBytes(out_ids[0..total_rows]));
++            if (e.target_graph) |*tg| tg.afterRead();
++            for (segs[0..windows.len], 0..) |seg, wi| {
++                for (0..seg.rows) |r| out[wi].sampled[r] = @intCast(out_ids[seg.row_off + r]);
++            }
++        }
++        for (windows, segs[0..windows.len], 0..) |w, seg, wi| {
++            if (w.tokens.len > 0) @memcpy(out[wi].drafts[0..w.tokens.len], w.tokens);
++            e.slots.items[seg.slot].active_pos = seg.pos0 + seg.rows;
++        }
++        return true;
++    }
++
+     fn bVerify(ptr: *anyopaque, windows: []const Window, out: []Verified) anyerror!void {
+         const e = of(ptr);
+         if (windows.len > e.slots.cap or out.len < windows.len) return error.BadWindow;
+-        // ponytail: sequential per-stream attention/verify across c<=4 slots; add batched multi-stream forward if c=4 verify latency becomes the bottleneck.
++        if (windows.len > 1 and try e.runVerifyBatch(windows, out)) return;
+         for (windows, 0..) |w, wi| {
+             const slot = e.slots.find(w.stream) orelse return error.UnknownStream;
+             const n = w.rows();
+@@ -838,6 +919,7 @@ pub fn open(
+     }
+ 
+     const logits_rows_cap: usize = if (draft_cfg != null) verify_tile_rows else 1;
++    const max_batch_rows: usize = n_streams * logits_rows_cap;
+     var counter = hip.Arena.counting();
+     const count_ops: hip.ops.Ops = .{ .l = &lib, .bf16 = true, .stream = @ptrFromInt(0x1), .arena = &counter, .prefill = true, .window = false };
+     try fwd.forward(count_ops, &weights, &kv, 1 << 40, 0, max_chunk, 1 << 40, true);
+@@ -846,14 +928,14 @@ pub fn open(
+     errdefer if (!owned_by_e) arena.deinit();
+     var ids_buf = try hip.DeviceBuffer.alloc(&driver, max_chunk * 4);
+     errdefer if (!owned_by_e) ids_buf.free();
+-    var logits_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * cfg.vocab * 4);
++    var logits_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * cfg.vocab * 4);
+     errdefer if (!owned_by_e) logits_buf.free();
+-    var tok_buf = try hip.DeviceBuffer.alloc(&driver, logits_rows_cap * 4);
++    var tok_buf = try hip.DeviceBuffer.alloc(&driver, max_batch_rows * 4);
+     errdefer if (!owned_by_e) tok_buf.free();
+     const use_graphs = target_graph_mod.TargetGraph.enabled(dev.policy.graphsOn(), o.world, n_streams, false);
+-    var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
++    var ids_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, max_batch_rows * 4) else null;
+     errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
+-    var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
++    var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, max_batch_rows * 4) else null;
+     errdefer if (!owned_by_e) if (tok_host) |*hb| hb.free();
+     var pos_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, 4) else null;
+     errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
+@@ -880,6 +962,7 @@ pub fn open(
+         .pos_host = pos_host,
+         .pos_buf = pos_buf,
+         .logits_rows_cap = logits_rows_cap,
++        .max_batch_rows = max_batch_rows,
+         .context = ctx_len,
+         .device_index = dev.index,
+         .tap_ring = tap_ring,
+@@ -961,6 +1044,22 @@ pub fn open(
+     };
+ }
+ 
++/// Greedy argmax over a finite f32 logit row (first largest; non-finite is an error).
++pub fn pickArgmaxF32(row: []const f32) !u32 {
++    if (row.len == 0) return error.InvalidLogits;
++    var best: f32 = row[0];
++    if (!std.math.isFinite(best)) return error.NonFiniteLogits;
++    var id: u32 = 0;
++    for (row[1..], 1..) |v, t| {
++        if (!std.math.isFinite(v)) return error.NonFiniteLogits;
++        if (v > best) {
++            best = v;
++            id = @intCast(t);
++        }
++    }
++    return id;
++}
++
+ /// Greedy pick among `mask`'s allowed f32 logits (first largest; non-finite is an error).
+ pub fn pickAllowedF32(row: []const f32, mask: []const u32) !u32 {
+     var best: f32 = 0;
+@@ -1059,3 +1158,9 @@ test "drafterBitsFromOpen preserves serve.Options.drafter_bits=0 and logs bf16 m
+     try std.testing.expectEqualStrings("bf16", drafterBitsMode(0));
+     try std.testing.expectEqualStrings("4", drafterBitsMode(4));
+ }
++
++test "pickArgmaxF32 returns first largest finite index and rejects non-finite" {
++    try std.testing.expectEqual(@as(u32, 2), try pickArgmaxF32(&.{ 1.0, 2.0, 5.0, 5.0, -1.0 }));
++    try std.testing.expectError(error.NonFiniteLogits, pickArgmaxF32(&.{ 1.0, std.math.nan(f32) }));
++    try std.testing.expectError(error.InvalidLogits, pickArgmaxF32(&.{}));
++}
+-- 
+2.43.0
+

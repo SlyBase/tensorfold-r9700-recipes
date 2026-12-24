@@ -1,0 +1,192 @@
+From 7fe06732d103d284d7b550d8ce390aa4192a09ed Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 10:44:03 +0000
+Subject: [PATCH] 
+ muse_glimmer:key-sliding-stage-and-keep-pre-wrap-decode-unstaged
+
+---
+ zig/src/families/muse_glimmer/forward.zig     | 31 +++++++++++++++++--
+ zig/src/families/muse_glimmer/native.zig      | 17 ++++++++--
+ .../families/muse_glimmer/target_graph.zig    |  7 ++++-
+ 3 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/forward.zig b/zig/src/families/muse_glimmer/forward.zig
+index e519f263d1..48591c3c99 100644
+--- a/zig/src/families/muse_glimmer/forward.zig
++++ b/zig/src/families/muse_glimmer/forward.zig
+@@ -123,8 +123,22 @@ pub const Options = struct {
+     pos0_dev: u64 = 0,
+     /// Optional fixed Split-KV count for full-attention layers during graph capture (0: auto).
+     attn_splits: usize = 0,
++    /// Explicit sliding-window staging override for cached graphs (null: true under pos0_dev, else pos0+rows > lslots).
++    sliding_stage: ?bool = null,
+ };
+ 
++/// Whether sliding-window K/V writes wrap over live keys and require k_stage/v_stage + kvCommit.
++pub fn needsSlidingStage(window: usize, rows: usize, pos0: usize, sliding_slots: usize) bool {
++    return window > 0 and rows > 1 and pos0 + rows > sliding_slots;
++}
++
++/// Resolve staging policy for a layer under optional device pos0 and explicit graph key override.
++pub fn resolveSlidingStage(win: usize, rows: usize, pos0: usize, lslots: usize, pos0_dev: u64, override: ?bool) bool {
++    if (win == 0 or rows <= 1) return false;
++    if (override) |ov| return ov;
++    return pos0_dev != 0 or pos0 + rows > lslots;
++}
++
+ /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
+ pub fn forward(
+     o: Ops,
+@@ -193,8 +207,8 @@ pub fn forwardOpts(
+         const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
+         const lslots = kv.layerSlotCount(i);
+         const win = cfg.windowPast(i);
+-        // Always stage sliding layers with rows > 1 under device pos0 so one cached graph covers pos0 <= 2048 and > 2048.
+-        const needs_stage = win > 0 and rows > 1 and (opts.pos0_dev != 0 or pos0 + rows > lslots);
++        // Only stage sliding layers when wrapping (or forced); avoids splitting online softmax at pos0 under <= 2048.
++        const needs_stage = resolveSlidingStage(win, rows, pos0, lslots, opts.pos0_dev, opts.sliding_stage);
+         const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+         try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
+@@ -318,3 +332,16 @@ test "canUseWmmaPrefillAttn selects WMMA12 only for Muse prefill geometry" {
+     try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 4, 128));
+     try std.testing.expect(!mgl.canUseWmmaPrefillAttn(true, true, false, 2048, 32, 2, 64));
+ }
++
++test "resolveSlidingStage keeps pre-wrap decode unstaged to match single-pass softmax" {
++    try std.testing.expect(!needsSlidingStage(2047, 7, 165, 2048));
++    try std.testing.expect(!needsSlidingStage(2047, 8, 2040, 2048));
++    try std.testing.expect(needsSlidingStage(2047, 8, 2041, 2048));
++    try std.testing.expect(!needsSlidingStage(2047, 1, 2048, 2048));
++    try std.testing.expect(!needsSlidingStage(0, 16, 4096, 4096));
++    try std.testing.expect(!resolveSlidingStage(2047, 7, 165, 2048, 0x1000, false));
++    try std.testing.expect(resolveSlidingStage(2047, 7, 165, 2048, 0x1000, true));
++    try std.testing.expect(resolveSlidingStage(2047, 7, 165, 2048, 0x1000, null));
++    try std.testing.expect(!resolveSlidingStage(2047, 1, 2048, 2048, 0x1000, true));
++    try std.testing.expect(!resolveSlidingStage(0, 16, 165, 2048, 0x1000, true));
++}
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index 261cdf2821..55da4056c5 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -242,6 +242,11 @@ const Engine = struct {
+         return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
+     }
+ 
++    fn needsSlidingStage(e: *const Engine, rows: usize, pos0: usize) bool {
++        if (rows <= 1 or e.weights.cfg.window == 0) return false;
++        return fwd.needsSlidingStage(e.weights.cfg.window, rows, pos0, @min(e.context, e.weights.cfg.window + 1));
++    }
++
+     fn canCapture(e: *const Engine, rows: usize, pos0: usize) bool {
+         _ = pos0;
+         if (e.target_graph == null or e.ids_host == null or e.tok_host == null or e.pos_host == null or e.pos_buf == null) return false;
+@@ -272,6 +277,7 @@ const Engine = struct {
+             const th = e.tok_host.?;
+             const ph = e.pos_host.?;
+             const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
++            const sliding_stage = e.needsSlidingStage(ids.len, pos0);
+             const ids_dst = ih.slice(i32);
+             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+             ph.slice(i32)[0] = @intCast(pos0);
+@@ -282,6 +288,7 @@ const Engine = struct {
+                 head_rows: usize,
+                 last_only: bool,
+                 splits: usize,
++                sliding_stage: bool,
+                 opts: fwd.Options,
+                 ih_view: hip.HostBuffer,
+                 th_view: hip.HostBuffer,
+@@ -300,6 +307,7 @@ const Engine = struct {
+                     var opts_g = c.opts;
+                     opts_g.pos0_dev = eng.pos_buf.?.base();
+                     opts_g.attn_splits = c.splits;
++                    opts_g.sliding_stage = c.sliding_stage;
+                     try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, opts_g);
+                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.head_rows * parts) else 0;
+@@ -308,13 +316,14 @@ const Engine = struct {
+                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                 }
+             };
+-            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits) }, e.stream, Ctx{
++            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits), .sliding_stage = sliding_stage }, e.stream, Ctx{
+                 .eng = e,
+                 .pos0 = pos0,
+                 .rows = ids.len,
+                 .head_rows = head_rows,
+                 .last_only = last_only,
+                 .splits = splits,
++                .sliding_stage = sliding_stage,
+                 .opts = fwd_opts,
+                 .ih_view = ih.view(0, ids.len * 4),
+                 .th_view = th.view(0, head_rows * 4),
+@@ -418,6 +427,7 @@ const Engine = struct {
+             const th = e.tok_host.?;
+             const ph = e.pos_host.?;
+             const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
++            const sliding_stage = e.needsSlidingStage(ids.len, pos0);
+             const ids_dst = ih.slice(i32);
+             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
+             ph.slice(i32)[0] = @intCast(pos0);
+@@ -427,6 +437,7 @@ const Engine = struct {
+                 pos0: usize,
+                 rows: usize,
+                 splits: usize,
++                sliding_stage: bool,
+                 tap_ptr: ?*const taps_mod.TapRing,
+                 ih_view: hip.HostBuffer,
+                 th_view: hip.HostBuffer,
+@@ -450,6 +461,7 @@ const Engine = struct {
+                         .stream_slot = c.slot,
+                         .pos0_dev = eng.pos_buf.?.base(),
+                         .attn_splits = c.splits,
++                        .sliding_stage = c.sliding_stage,
+                     });
+                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+@@ -458,12 +470,13 @@ const Engine = struct {
+                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                 }
+             };
+-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits) }, e.stream, Ctx{
++            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits), .sliding_stage = sliding_stage }, e.stream, Ctx{
+                 .eng = e,
+                 .slot = slot,
+                 .pos0 = pos0,
+                 .rows = ids.len,
+                 .splits = splits,
++                .sliding_stage = sliding_stage,
+                 .tap_ptr = tap_ptr,
+                 .ih_view = ih.view(0, ids.len * 4),
+                 .th_view = th.view(0, ids.len * 4),
+diff --git a/zig/src/families/muse_glimmer/target_graph.zig b/zig/src/families/muse_glimmer/target_graph.zig
+index 46ff687605..4dfe258851 100644
+--- a/zig/src/families/muse_glimmer/target_graph.zig
++++ b/zig/src/families/muse_glimmer/target_graph.zig
+@@ -10,6 +10,7 @@ pub const Key = struct {
+     taps: bool = false,
+     last_only: bool = false,
+     splits: u8 = 1,
++    sliding_stage: bool = false,
+ };
+ const Graphs = hip.graph_cache.CacheOf(Key, u8, hip.graph_split.Split);
+ 
+@@ -360,9 +361,13 @@ test "TargetGraph replays cached void exec without re-capture or update and sepa
+     try std.testing.expectEqual(@as(usize, 3), Mock.launches);
+     try std.testing.expectEqual(@as(usize, 2), tg.graphs.replayed);
+     try std.testing.expectEqual(@as(usize, 1), calls);
+-    // Different splits bucket or slot captures a separate graph exec.
++    // Different splits bucket, sliding_stage, or slot captures a separate graph exec.
+     const k8_sp: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16 };
+     try tg.submit(void, k8_sp, s, ctx, Ctx.body);
+     try std.testing.expectEqual(@as(usize, 2), Mock.exec_n);
+     try std.testing.expectEqual(@as(usize, 2), calls);
++    const k8_st: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16, .sliding_stage = true };
++    try tg.submit(void, k8_st, s, ctx, Ctx.body);
++    try std.testing.expectEqual(@as(usize, 3), Mock.exec_n);
++    try std.testing.expectEqual(@as(usize, 3), calls);
+ }
+-- 
+2.43.0
+

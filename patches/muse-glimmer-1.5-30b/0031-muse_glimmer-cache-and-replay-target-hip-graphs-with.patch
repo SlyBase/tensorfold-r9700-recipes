@@ -1,0 +1,537 @@
+From 36ccd4c99fb279bfd4178ea8c86847ecc0f2eb82 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 09:30:23 +0000
+Subject: [PATCH] 
+ muse_glimmer:cache-and-replay-target-hip-graphs-with-device-pos0
+
+---
+ zig/kernels/hip/muse_glimmer/muse_glimmer.hip | 19 ++--
+ zig/src/families/muse_glimmer/forward.zig     | 20 +++--
+ zig/src/families/muse_glimmer/native.zig      | 41 +++++++--
+ .../families/muse_glimmer/target_graph.zig    | 76 +++++++++++++---
+ zig/src/hip/launches/muse_glimmer.zig         | 89 +++++++++++++++++++
+ 5 files changed, 217 insertions(+), 28 deletions(-)
+
+diff --git a/zig/kernels/hip/muse_glimmer/muse_glimmer.hip b/zig/kernels/hip/muse_glimmer/muse_glimmer.hip
+index c0daa5f3dd..b4b030b018 100644
+--- a/zig/kernels/hip/muse_glimmer/muse_glimmer.hip
++++ b/zig/kernels/hip/muse_glimmer/muse_glimmer.hip
+@@ -286,8 +286,10 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
+     const void* q_in, const void* k_in, const void* v_in,
+     float* q_out, uint16_t* k_cache, uint16_t* v_cache,
+     uint16_t* k_stage, uint16_t* v_stage,
+-    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
+-    float eps, float theta, int window, int q_kind, int k_kind, int v_kind) {
++    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
++    float eps, float theta, int window, int q_kind, int k_kind, int v_kind,
++    const int32_t* pos0_ptr) {
++    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+     const int r = blockIdx.y;
+     const int h = blockIdx.x;
+     if (r >= rows) return;
+@@ -353,7 +355,9 @@ extern "C" __global__ void __launch_bounds__(256) mg_qk_norm_rope(
+ extern "C" __global__ void __launch_bounds__(256) mg_kv_commit(
+     const uint16_t* k_stage, const uint16_t* v_stage,
+     uint16_t* k_cache, uint16_t* v_cache,
+-    int rows, int n_kv, int d, int pos0, int total_slots, int window) {
++    int rows, int n_kv, int d, int pos0_arg, int total_slots, int window,
++    const int32_t* pos0_ptr) {
++    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+     const int kh = blockIdx.x;
+     const int r = blockIdx.y;
+     const int tid = threadIdx.x;
+@@ -369,8 +373,9 @@ extern "C" __global__ void __launch_bounds__(kAttnThreads) mg_causal_attn(
+     const float* q_in, const uint16_t* k_cache, const uint16_t* v_cache,
+     const uint16_t* k_stage, const uint16_t* v_stage,
+     float* out, float* part_ml, float* part_acc,
+-    int rows, int n_q, int n_kv, int d, int pos0, int total_slots,
+-    float sm_scale, int window, int num_splits) {
++    int rows, int n_q, int n_kv, int d, int pos0_arg, int total_slots,
++    float sm_scale, int window, int num_splits, const int32_t* pos0_ptr) {
++    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+     const int warp = threadIdx.x >> 5;
+     const int lane = threadIdx.x & 31;
+     const int h = static_cast<int>(blockIdx.x) * kAttnWarps + warp;
+@@ -852,7 +857,9 @@ extern "C" __global__ void __launch_bounds__(256) mg_causal_attn_wmma12(
+ 
+ extern "C" __global__ void __launch_bounds__(kBlock) mg_tap_ring_row(
+     const float* res, uint16_t* ring,
+-    int rows, int hidden, int n_taps, int slot, int pos0, int ring_rows) {
++    int rows, int hidden, int n_taps, int slot, int pos0_arg, int ring_rows,
++    const int32_t* pos0_ptr) {
++    const int pos0 = pos0_ptr ? *pos0_ptr : pos0_arg;
+     const int r = blockIdx.x;
+     if (r >= rows) return;
+     const int ring_row = (pos0 + r) % ring_rows;
+diff --git a/zig/src/families/muse_glimmer/forward.zig b/zig/src/families/muse_glimmer/forward.zig
+index 2c8780eea1..e519f263d1 100644
+--- a/zig/src/families/muse_glimmer/forward.zig
++++ b/zig/src/families/muse_glimmer/forward.zig
+@@ -119,6 +119,10 @@ pub const Options = struct {
+     kv_only_final_layer: bool = false,
+     emit_logits: bool = true,
+     stream_slot: usize = 0,
++    /// Optional device int32 holding live pos0 for cached HIP graph replay (0: use host pos0).
++    pos0_dev: u64 = 0,
++    /// Optional fixed Split-KV count for full-attention layers during graph capture (0: auto).
++    attn_splits: usize = 0,
+ };
+ 
+ /// Run one text-only forward pass for `rows` tokens at positions `[pos0, pos0 + rows)`.
+@@ -189,15 +193,16 @@ pub fn forwardOpts(
+         const vc = try kv.layerPtrSlot(kv.v, opts.stream_slot, i);
+         const lslots = kv.layerSlotCount(i);
+         const win = cfg.windowPast(i);
+-        const needs_stage = win > 0 and rows > 1 and pos0 + rows > lslots;
++        // Always stage sliding layers with rows > 1 under device pos0 so one cached graph covers pos0 <= 2048 and > 2048.
++        const needs_stage = win > 0 and rows > 1 and (opts.pos0_dev != 0 or pos0 + rows > lslots);
+         const k_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+         const v_stage: u64 = if (needs_stage) try o.arena.take(rows * kv_dim * 2) else 0;
+-        try mgl.qkNormRope(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, o.stream);
++        try mgl.qkNormRopePos(o.l, q.ptr, @backingInt(q.kind), k.ptr, @backingInt(k.kind), v.ptr, @backingInt(v.kind), q_rot, kc, vc, k_stage, v_stage, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, eps, cfg.ropeTheta(i), win, opts.pos0_dev, o.stream);
+ 
+         // PR #11120: on non-final single-slot prefill chunks, break after layer 51 writes K/V (unless tapped).
+         if (opts.kv_only_final_layer and i + 1 == cfg.layers and (opts.taps == null or opts.taps.?.slotOf(i) == null)) {
+             if (needs_stage) {
+-                try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
++                try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
+             }
+             break;
+         }
+@@ -206,13 +211,13 @@ pub fn forwardOpts(
+             try mgl.causalAttnWmma12(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, o.stream);
+         } else {
+             const max_klen = if (win > 0) @min(pos0 + rows, win + 1) else (pos0 + rows);
+-            const splits = mgl.attnSplits(rows, cfg.heads, max_klen);
++            const splits = if (win > 0) 1 else if (opts.attn_splits > 0) opts.attn_splits else mgl.attnSplits(rows, cfg.heads, max_klen);
+             const part_ml: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * 2) else 0;
+             const part_acc: u64 = if (splits > 1) try o.arena.of(f32, splits * rows * cfg.heads * cfg.head_dim) else 0;
+-            try mgl.causalAttn(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, o.stream);
++            try mgl.causalAttnPos(o.l, q_rot, kc, vc, k_stage, v_stage, att_f32, part_ml, part_acc, rows, cfg.heads, cfg.kv_heads, cfg.head_dim, pos0, lslots, sm_scale, win, splits, opts.pos0_dev, o.stream);
+         }
+         if (needs_stage) {
+-            try mgl.kvCommit(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, o.stream);
++            try mgl.kvCommitPos(o.l, k_stage, v_stage, kc, vc, rows, cfg.kv_heads, cfg.head_dim, pos0, lslots, win, opts.pos0_dev, o.stream);
+         }
+         try mgl.mulSigmoid(o.l, att_f32, g.ptr, @backingInt(g.kind), gate_bf16, rows * q_dim, o.stream);
+ 
+@@ -238,7 +243,8 @@ pub fn forwardOpts(
+                 if (opts.tap_skip_rows < rows) {
+                     const keep_rows = rows - opts.tap_skip_rows;
+                     const res_src = res + opts.tap_skip_rows * h * 4;
+-                    try mgl.tapRingRow(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, o.stream);
++                    const tap_pos_dev: u64 = if (opts.tap_skip_rows == 0) opts.pos0_dev else 0;
++                    try mgl.tapRingRowPos(o.l, res_src, tap_base, keep_rows, h, tr.n_taps, slot, pos0 + opts.tap_skip_rows, tr.rows, tap_pos_dev, o.stream);
+                 }
+             }
+         }
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index d8ec6ea531..57863941d0 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -160,6 +160,8 @@ const Engine = struct {
+     target_graph: ?target_graph_mod.TargetGraph = null,
+     ids_host: ?hip.HostBuffer = null,
+     tok_host: ?hip.HostBuffer = null,
++    pos_host: ?hip.HostBuffer = null,
++    pos_buf: ?hip.DeviceBuffer = null,
+     draft_active: bool = false,
+     logits_owner: ?usize = null,
+     slots: StreamSlots = .{},
+@@ -176,6 +178,8 @@ const Engine = struct {
+         if (e.draft2b) |*sc| sc.deinit();
+         if (e.tap_ring) |*tr| tr.deinit();
+         e.tokens_by_handle.deinit(e.gpa);
++        if (e.pos_buf) |*db| db.free();
++        if (e.pos_host) |*hb| hb.free();
+         if (e.tok_host) |*hb| hb.free();
+         if (e.ids_host) |*hb| hb.free();
+         e.tok_buf.free();
+@@ -229,9 +233,9 @@ const Engine = struct {
+     }
+ 
+     fn canCapture(e: *const Engine, rows: usize, pos0: usize) bool {
+-        if (e.target_graph == null or e.ids_host == null or e.tok_host == null) return false;
++        _ = pos0;
++        if (e.target_graph == null or e.ids_host == null or e.tok_host == null or e.pos_host == null or e.pos_buf == null) return false;
+         if (!target_graph_mod.isGraphRowBucket(rows)) return false;
+-        if (target_graph_mod.hasDynamicStage(e.weights.cfg.window, rows, pos0, e.weights.cfg.window + 1)) return false;
+         return true;
+     }
+ 
+@@ -256,17 +260,22 @@ const Engine = struct {
+             try tg.beforeRound(e.stream);
+             const ih = e.ids_host.?;
+             const th = e.tok_host.?;
++            const ph = e.pos_host.?;
++            const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
+             const ids_dst = ih.slice(i32);
+             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
++            ph.slice(i32)[0] = @intCast(pos0);
+             const Ctx = struct {
+                 eng: *Engine,
+                 pos0: usize,
+                 rows: usize,
+                 head_rows: usize,
+                 last_only: bool,
++                splits: usize,
+                 opts: fwd.Options,
+                 ih_view: hip.HostBuffer,
+                 th_view: hip.HostBuffer,
++                ph_view: hip.HostBuffer,
+                 pub fn save(c: @This()) usize {
+                     return c.eng.arena.used;
+                 }
+@@ -277,7 +286,11 @@ const Engine = struct {
+                     const eng = c.eng;
+                     eng.arena.reset();
+                     try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
+-                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, c.opts);
++                    try eng.pos_buf.?.uploadAsync(0, c.ph_view, eng.stream);
++                    var opts_g = c.opts;
++                    opts_g.pos0_dev = eng.pos_buf.?.base();
++                    opts_g.attn_splits = c.splits;
++                    try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), c.last_only, opts_g);
+                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.head_rows * parts) else 0;
+                     const part_i: u64 = if (parts > 1) try eng.arena.of(i32, c.head_rows * parts) else 0;
+@@ -285,15 +298,17 @@ const Engine = struct {
+                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                 }
+             };
+-            try tg.submit(void, .{ .phase = .head, .rows = ids.len }, e.stream, Ctx{
++            try tg.submit(void, .{ .phase = .head, .rows = ids.len, .slot = @intCast(slot), .taps = fwd_opts.taps != null, .last_only = last_only, .splits = @intCast(splits) }, e.stream, Ctx{
+                 .eng = e,
+                 .pos0 = pos0,
+                 .rows = ids.len,
+                 .head_rows = head_rows,
+                 .last_only = last_only,
++                .splits = splits,
+                 .opts = fwd_opts,
+                 .ih_view = ih.view(0, ids.len * 4),
+                 .th_view = th.view(0, head_rows * 4),
++                .ph_view = ph.view(0, 4),
+             }, Ctx.body);
+             try e.stream.synchronizeSpin();
+             tg.afterRead();
+@@ -383,16 +398,21 @@ const Engine = struct {
+             try tg.beforeRound(e.stream);
+             const ih = e.ids_host.?;
+             const th = e.tok_host.?;
++            const ph = e.pos_host.?;
++            const splits = hip.launches.muse_glimmer.graphSplitsBucket(pos0 + ids.len);
+             const ids_dst = ih.slice(i32);
+             for (ids, 0..) |tok, i| ids_dst[i] = @intCast(tok);
++            ph.slice(i32)[0] = @intCast(pos0);
+             const Ctx = struct {
+                 eng: *Engine,
+                 slot: usize,
+                 pos0: usize,
+                 rows: usize,
++                splits: usize,
+                 tap_ptr: ?*const taps_mod.TapRing,
+                 ih_view: hip.HostBuffer,
+                 th_view: hip.HostBuffer,
++                ph_view: hip.HostBuffer,
+                 pub fn save(c: @This()) usize {
+                     return c.eng.arena.used;
+                 }
+@@ -403,12 +423,15 @@ const Engine = struct {
+                     const eng = c.eng;
+                     eng.arena.reset();
+                     try eng.ids_buf.uploadAsync(0, c.ih_view, eng.stream);
++                    try eng.pos_buf.?.uploadAsync(0, c.ph_view, eng.stream);
+                     try fwd.forwardOpts(eng.makeOps(false), &eng.weights, &eng.kv, eng.ids_buf.base(), c.pos0, c.rows, eng.logits_buf.base(), false, .{
+                         .taps = c.tap_ptr,
+                         .tap_skip_rows = 0,
+                         .kv_only_final_layer = false,
+                         .emit_logits = true,
+                         .stream_slot = c.slot,
++                        .pos0_dev = eng.pos_buf.?.base(),
++                        .attn_splits = c.splits,
+                     });
+                     const parts = hip.launches.muse_glimmer.argmaxPartCount(eng.weights.cfg.vocab);
+                     const part_v: u64 = if (parts > 1) try eng.arena.of(f32, c.rows * parts) else 0;
+@@ -417,14 +440,16 @@ const Engine = struct {
+                     try eng.tok_buf.downloadAsync(0, c.th_view, eng.stream);
+                 }
+             };
+-            try tg.submit(void, .{ .phase = .verify, .rows = ids.len }, e.stream, Ctx{
++            try tg.submit(void, .{ .phase = .verify, .rows = ids.len, .slot = @intCast(slot), .taps = tap_ptr != null, .last_only = false, .splits = @intCast(splits) }, e.stream, Ctx{
+                 .eng = e,
+                 .slot = slot,
+                 .pos0 = pos0,
+                 .rows = ids.len,
++                .splits = splits,
+                 .tap_ptr = tap_ptr,
+                 .ih_view = ih.view(0, ids.len * 4),
+                 .th_view = th.view(0, ids.len * 4),
++                .ph_view = ph.view(0, 4),
+             }, Ctx.body);
+             e.logits_owner = null;
+             if (e.draft_active) if (e.tap_ring) |*tr| try tr.noteWrite(slot, pos0, ids.len);
+@@ -799,6 +824,10 @@ pub fn open(
+     errdefer if (!owned_by_e) if (ids_host) |*hb| hb.free();
+     var tok_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, verify_tile_rows * 4) else null;
+     errdefer if (!owned_by_e) if (tok_host) |*hb| hb.free();
++    var pos_host: ?hip.HostBuffer = if (use_graphs) try hip.HostBuffer.alloc(&driver, 4) else null;
++    errdefer if (!owned_by_e) if (pos_host) |*hb| hb.free();
++    var pos_buf: ?hip.DeviceBuffer = if (use_graphs) try hip.DeviceBuffer.alloc(&driver, 4) else null;
++    errdefer if (!owned_by_e) if (pos_buf) |*db| db.free();
+     var target_graph: ?target_graph_mod.TargetGraph = if (use_graphs) try target_graph_mod.TargetGraph.init(gpa, &driver) else null;
+     errdefer if (!owned_by_e) if (target_graph) |*tg| tg.deinit();
+ 
+@@ -817,6 +846,8 @@ pub fn open(
+         .target_graph = target_graph,
+         .ids_host = ids_host,
+         .tok_host = tok_host,
++        .pos_host = pos_host,
++        .pos_buf = pos_buf,
+         .logits_rows_cap = logits_rows_cap,
+         .context = ctx_len,
+         .device_index = dev.index,
+diff --git a/zig/src/families/muse_glimmer/target_graph.zig b/zig/src/families/muse_glimmer/target_graph.zig
+index 3eabf66b19..46ff687605 100644
+--- a/zig/src/families/muse_glimmer/target_graph.zig
++++ b/zig/src/families/muse_glimmer/target_graph.zig
+@@ -3,17 +3,21 @@ const std = @import("std");
+ const hip = @import("hip");
+ 
+ pub const Phase = enum { verify, keep, head };
+-pub const Key = struct { phase: Phase, rows: usize };
++pub const Key = struct {
++    phase: Phase,
++    rows: usize,
++    slot: u8 = 0,
++    taps: bool = false,
++    last_only: bool = false,
++    splits: u8 = 1,
++};
+ const Graphs = hip.graph_cache.CacheOf(Key, u8, hip.graph_split.Split);
+ 
+-pub const row_buckets = [_]usize{ 1, 2, 4, 8, 12, 16 };
++pub const row_buckets = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+ 
+-/// Whether `rows` hits one of Muse-Glimmer's target HIP graph capture buckets.
++/// Whether `rows` hits one of Muse-Glimmer's cached target HIP graph row counts (exact 1..16).
+ pub fn isGraphRowBucket(rows: usize) bool {
+-    return switch (rows) {
+-        1, 2, 4, 8, 12, 16 => true,
+-        else => false,
+-    };
++    return rows >= 1 and rows <= 16;
+ }
+ 
+ /// Sliding-window KV wrap with rows > 1 triggers dynamic k_stage/v_stage + kvCommit: fall back eager.
+@@ -87,12 +91,23 @@ pub const TargetGraph = struct {
+         return .{ .gpa = t.graphs.gpa, .pieces = pieces, .comm = null };
+     }
+ 
+-    /// Capture, update in place, or re-instantiate on topology change; restore host mark and fall back eager on capture failure.
++    /// Replay cached exec graph directly for void bodies (device pos0 updated via pinned H2D node);
++    /// capture once per Key, restore host mark and fall back eager on capture failure.
+     pub fn submit(t: *TargetGraph, comptime Out: type, key: Key, s: hip.Stream, ctx: anytype, comptime body: fn (@TypeOf(ctx)) anyerror!Out) !Out {
+         errdefer t.host_done = false;
+         if (key.phase != .keep) t.host_done = false;
+         const entry = try t.graphs.find(key);
+         if (entry.state == .failed) return body(ctx);
++        if (comptime Out == void) {
++            if (entry.exec) |split| {
++                split.launchOn(s) catch |err| {
++                    t.graphs.revoke(entry);
++                    return err;
++                };
++                t.graphs.replayed += 1;
++                return;
++            }
++        }
+         hip.graph.beginCapture(s, .thread_local) catch {
+             t.graphs.revoke(entry);
+             return body(ctx);
+@@ -242,9 +257,9 @@ const Mock = struct {
+     }
+ };
+ 
+-test "TargetGraph admits Muse row buckets 1,2,4,8,12,16 and rejects dynamic sliding stage" {
++test "TargetGraph admits Muse exact rows 1..16 and checks dynamic sliding stage helper" {
+     for (row_buckets) |r| try std.testing.expect(isGraphRowBucket(r));
+-    for ([_]usize{ 0, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 32 }) |r| try std.testing.expect(!isGraphRowBucket(r));
++    for ([_]usize{ 0, 17, 32 }) |r| try std.testing.expect(!isGraphRowBucket(r));
+     try std.testing.expect(!hasDynamicStage(0, 16, 4096, 2048));
+     try std.testing.expect(!hasDynamicStage(2047, 1, 4096, 2048));
+     try std.testing.expect(!hasDynamicStage(2047, 16, 2032, 2048));
+@@ -310,3 +325,44 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
+     try std.testing.expectError(error.BodyFail, tg.submit(u32, .{ .phase = .verify, .rows = 4 }, s, ctx, Ctx.body));
+     try std.testing.expectEqual(@as(usize, 0), calls);
+ }
++
++test "TargetGraph replays cached void exec without re-capture or update and separates keys" {
++    Mock.reset();
++    const r = Mock.runtime();
++    const s: hip.Stream = .{ .r = &r, .handle = @ptrFromInt(8) };
++    var tg = try TargetGraph.init(std.testing.allocator, &r);
++    defer tg.deinit();
++    const Ctx = struct {
++        calls: *usize,
++        pub fn save(c: @This()) usize {
++            return c.calls.*;
++        }
++        pub fn restore(c: @This(), m: usize) void {
++            c.calls.* = m;
++        }
++        fn body(c: @This()) anyerror!void {
++            c.calls.* += 1;
++        }
++    };
++    var calls: usize = 0;
++    const ctx: Ctx = .{ .calls = &calls };
++    const k8: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 1 };
++    try tg.submit(void, k8, s, ctx, Ctx.body);
++    try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
++    try std.testing.expectEqual(@as(usize, 1), Mock.launches);
++    try std.testing.expectEqual(@as(usize, 0), Mock.updates);
++    try std.testing.expectEqual(@as(usize, 1), calls);
++    // Replays reuse cached exec directly without re-running capture body or exec update.
++    try tg.submit(void, k8, s, ctx, Ctx.body);
++    try tg.submit(void, k8, s, ctx, Ctx.body);
++    try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
++    try std.testing.expectEqual(@as(usize, 0), Mock.updates);
++    try std.testing.expectEqual(@as(usize, 3), Mock.launches);
++    try std.testing.expectEqual(@as(usize, 2), tg.graphs.replayed);
++    try std.testing.expectEqual(@as(usize, 1), calls);
++    // Different splits bucket or slot captures a separate graph exec.
++    const k8_sp: Key = .{ .phase = .verify, .rows = 8, .slot = 0, .taps = true, .splits = 16 };
++    try tg.submit(void, k8_sp, s, ctx, Ctx.body);
++    try std.testing.expectEqual(@as(usize, 2), Mock.exec_n);
++    try std.testing.expectEqual(@as(usize, 2), calls);
++}
+diff --git a/zig/src/hip/launches/muse_glimmer.zig b/zig/src/hip/launches/muse_glimmer.zig
+index f14a5419b6..62c9b17d34 100644
+--- a/zig/src/hip/launches/muse_glimmer.zig
++++ b/zig/src/hip/launches/muse_glimmer.zig
+@@ -70,6 +70,16 @@ pub fn attnSplits(rows: usize, n_q: usize, max_klen: usize) usize {
+     return @max(1, @min(max_attn_splits, target));
+ }
+ 
++/// Coarse Split-KV bucket for cached target HIP graphs (keeps topology stable across positions).
++pub fn graphSplitsBucket(max_klen: usize) usize {
++    if (max_klen <= 2048) return 1;
++    const sp = attnSplits(1, 1, max_klen);
++    if (sp <= 8) return 8;
++    if (sp <= 16) return 16;
++    if (sp <= 24) return 24;
++    return 32;
++}
++
+ pub fn argmaxPartCount(vocab: usize) usize {
+     if (vocab <= 4096) return 1;
+     return @min(@as(usize, 64), cdiv(vocab, 4096));
+@@ -141,6 +151,27 @@ pub fn qkNormRope(
+     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+     try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
+     try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
++    try a.add(@as(u64, 0));
++    try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
++}
++
++pub fn qkNormRopePos(
++    l: *const Launcher, q_in: u64, q_kind: c_int, k_in: u64, k_kind: c_int, v_in: u64, v_kind: c_int,
++    q_out: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
++    rows: usize, n_q: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize,
++    eps: f32, theta: f32, window: usize, pos0_dev: u64, s: S,
++) Error!void {
++    if (rows == 0 or n_q == 0 or n_kv == 0 or d == 0 or d > 256 or (d & 1) != 0) return invalid("mg_qk_norm_rope");
++    if (total_slots == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_qk_norm_rope slots");
++    var a: Args = .{};
++    try a.add(q_in); try a.add(k_in); try a.add(v_in);
++    try a.add(q_out); try a.add(k_cache); try a.add(v_cache);
++    try a.add(k_stage); try a.add(v_stage);
++    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
++    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
++    try a.add(eps); try a.add(theta); try a.add(@as(c_int, @intCast(window)));
++    try a.add(q_kind); try a.add(k_kind); try a.add(v_kind);
++    try a.add(pos0_dev);
+     try l.go(l.muse_glimmer.qk_norm_rope, dim(n_q + n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
+ }
+ 
+@@ -163,6 +194,20 @@ pub fn kvCommit(
+     try a.add(k_stage); try a.add(v_stage); try a.add(k_cache); try a.add(v_cache);
+     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
+     try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
++    try a.add(@as(u64, 0));
++    try l.go(l.muse_glimmer.kv_commit, dim(n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
++}
++
++pub fn kvCommitPos(
++    l: *const Launcher, k_stage: u64, v_stage: u64, k_cache: u64, v_cache: u64,
++    rows: usize, n_kv: usize, d: usize, pos0: usize, total_slots: usize, window: usize, pos0_dev: u64, s: S,
++) Error!void {
++    if (rows == 0 or n_kv == 0 or d == 0 or d > 256 or total_slots == 0) return invalid("mg_kv_commit");
++    var a: Args = .{};
++    try a.add(k_stage); try a.add(v_stage); try a.add(k_cache); try a.add(v_cache);
++    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_kv))); try a.add(@as(c_int, @intCast(d)));
++    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots))); try a.add(@as(c_int, @intCast(window)));
++    try a.add(pos0_dev);
+     try l.go(l.muse_glimmer.kv_commit, dim(n_kv, rows, 1), dim(d, 1, 1), 0, s, &a);
+ }
+ 
+@@ -197,6 +242,34 @@ pub fn causalAttn(
+     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
+     try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
+     try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
++    try a.add(@as(u64, 0));
++    const q_blocks = cdiv(n_q, attn_warps);
++    try l.go(l.muse_glimmer.causal_attn, dim(q_blocks, rows, splits), dim(attn_warps * 32, 1, 1), 0, s, &a);
++    if (splits > 1) {
++        var b: Args = .{};
++        try b.add(part_ml); try b.add(part_acc); try b.add(out);
++        try b.add(@as(c_int, @intCast(rows))); try b.add(@as(c_int, @intCast(n_q))); try b.add(@as(c_int, @intCast(d)));
++        try b.add(@as(c_int, @intCast(splits)));
++        try l.go(l.muse_glimmer.causal_attn_reduce, dim(q_blocks, rows, 1), dim(attn_warps * 32, 1, 1), 0, s, &b);
++    }
++}
++
++pub fn causalAttnPos(
++    l: *const Launcher, q_in: u64, k_cache: u64, v_cache: u64, k_stage: u64, v_stage: u64,
++    out: u64, part_ml: u64, part_acc: u64, rows: usize, n_q: usize, n_kv: usize, d: usize,
++    pos0: usize, total_slots: usize, sm_scale: f32, window: usize, splits: usize, pos0_dev: u64, s: S,
++) Error!void {
++    if (rows == 0 or n_q == 0 or n_kv == 0 or n_q % n_kv != 0 or d == 0 or d > 256) return invalid("mg_causal_attn");
++    if (total_slots == 0 or splits == 0 or (pos0_dev == 0 and window == 0 and pos0 + rows > total_slots)) return invalid("mg_causal_attn slots");
++    if (splits > 1 and (part_ml == 0 or part_acc == 0)) return invalid("mg_causal_attn splits");
++    var a: Args = .{};
++    try a.add(q_in); try a.add(k_cache); try a.add(v_cache);
++    try a.add(k_stage); try a.add(v_stage);
++    try a.add(out); try a.add(part_ml); try a.add(part_acc);
++    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(n_q))); try a.add(@as(c_int, @intCast(n_kv)));
++    try a.add(@as(c_int, @intCast(d))); try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(total_slots)));
++    try a.add(sm_scale); try a.add(@as(c_int, @intCast(window))); try a.add(@as(c_int, @intCast(splits)));
++    try a.add(pos0_dev);
+     const q_blocks = cdiv(n_q, attn_warps);
+     try l.go(l.muse_glimmer.causal_attn, dim(q_blocks, rows, splits), dim(attn_warps * 32, 1, 1), 0, s, &a);
+     if (splits > 1) {
+@@ -315,5 +388,21 @@ pub fn tapRingRow(
+     try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden)));
+     try a.add(@as(c_int, @intCast(n_taps))); try a.add(@as(c_int, @intCast(slot)));
+     try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
++    try a.add(@as(u64, 0));
++    try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
++}
++
++pub fn tapRingRowPos(
++    l: *const Launcher, res: u64, ring: u64, rows: usize, hidden: usize,
++    n_taps: usize, slot: usize, pos0: usize, ring_rows: usize, pos0_dev: u64, s: S,
++) Error!void {
++    if (rows == 0) return;
++    if (hidden == 0 or n_taps == 0 or slot >= n_taps or ring_rows == 0) return invalid("mg_tap_ring_row");
++    var a: Args = .{};
++    try a.add(res); try a.add(ring);
++    try a.add(@as(c_int, @intCast(rows))); try a.add(@as(c_int, @intCast(hidden)));
++    try a.add(@as(c_int, @intCast(n_taps))); try a.add(@as(c_int, @intCast(slot)));
++    try a.add(@as(c_int, @intCast(pos0))); try a.add(@as(c_int, @intCast(ring_rows)));
++    try a.add(pos0_dev);
+     try l.go(l.muse_glimmer.tap_ring_row, dim(rows, 1, 1), dim(256, 1, 1), 0, s, &a);
+ }
+-- 
+2.43.0
+

@@ -1,0 +1,18 @@
+From e11fefccc1ab2c9768b92d3eb43753e9539e8305 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 17:25:24 +0000
+Subject: [PATCH] qwen4 hip: Wave 4 drafter graph cache at upstream
+ hip_serve/draft path
+
+---
+ .../{families/qwen3_5/backend/hip => hip_serve}/draft/graph.zig   | 0
+ 1 file changed, 0 insertions(+), 0 deletions(-)
+ rename zig/src/{families/qwen3_5/backend/hip => hip_serve}/draft/graph.zig (100%)
+
+diff --git a/zig/src/families/qwen3_5/backend/hip/draft/graph.zig b/zig/src/hip_serve/draft/graph.zig
+similarity index 100%
+rename from zig/src/families/qwen3_5/backend/hip/draft/graph.zig
+rename to zig/src/hip_serve/draft/graph.zig
+-- 
+2.43.0
+

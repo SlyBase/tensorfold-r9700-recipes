@@ -1,0 +1,55 @@
+name: upstream-freshness
+
+# Daily check: do the SlyBase patch series still apply to current TensorFold upstream main?
+# Green = the series is still fine on upstream main; red = upstream moved and the series
+# needs a rebase (an issue is opened automatically).
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  series-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone upstream TensorFold
+        run: git clone -q --filter=blob:none https://github.com/ashhart/TensorFold.git /tmp/tensorfold-upstream
+
+      - name: Check patch series against upstream main
+        id: check
+        run: |
+          set +e
+          rc=0
+          for t in muse-glimmer-1.5-30b qwen4-35b-a3b; do
+            echo "::group::$t on upstream main"
+            bash tools/upstream-setup.sh "$t" "/tmp/tf-$t" --ref origin/main --check
+            r=$?
+            echo "::endgroup::"
+            [ $r -eq 0 ] || { echo "$t: CONFLICT"; rc=1; }
+          done
+          if [ $rc -ne 0 ]; then
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit $rc
+
+      - name: Open issue on conflict
+        if: failure() && steps.check.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="upstream moved: SlyBase patch series needs a rebase"
+          if gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$title" --json number | grep -q '"number"'; then
+            echo "issue already open"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The daily upstream-freshness check failed against upstream main. Rebase the series in patches/ (see versions.toml for the last verified base) and bump the pin. Run: \`\`\`bash\nbash tools/upstream-setup.sh <target> /tmp/x --ref origin/main --check\n\`\`\`"
+          fi

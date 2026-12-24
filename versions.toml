@@ -1,0 +1,17 @@
+# Pins for building TensorFold with the SlyBase patch series.
+# `base` is the upstream commit the series was last verified against.
+# `head` is the SlyBase/TensorFold branch produced by applying the series.
+
+[upstream]
+repo = "https://github.com/ashhart/TensorFold.git"
+base = "98efb52c7c79d0ec48a1597db464c7610a8f9372"
+
+[muse-glimmer-1.5-30b]
+series = "patches/muse-glimmer-1.5-30b"
+head = "6a6dcc52f92b1f159b7a8e80a64a5346f1e1bc70"
+branch = "feat/muse-glimmer-hip"
+
+[qwen4-35b-a3b]
+series = "patches/qwen4-35b-a3b"
+head = "96ede01c94854a37548e97407b78f28f1c2efaee"
+branch = "qwen4-exl3-mul24"

@@ -1,0 +1,52 @@
+From 1d5c02aac54fb5b0d86ef47121d1520b2d856e40 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 02:38:03 +0000
+Subject: [PATCH] draft: gate pack_w12 on wmma12 preconditions and refuse
+ silent fallback
+
+---
+ zig/src/hip/ops/project.zig       | 6 +++++-
+ zig/src/hip_serve/draft/draft.zig | 3 ++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/hip/ops/project.zig b/zig/src/hip/ops/project.zig
+index 1d93a16cc3..935e376583 100644
+--- a/zig/src/hip/ops/project.zig
++++ b/zig/src/hip/ops/project.zig
+@@ -324,6 +324,7 @@ pub fn affine(o: Ops, x: Tensor, w: Affine, m: usize, f32_out: bool) Error!Tenso
+         }, .{}, o.stream);
+         return .{ .ptr = out, .kind = if (f32_out) .f32 else x.kind };
+     }
++    if (w.packed_w12) return error.BadShape;
+     const tile = z.affine.choose(.project, if (o.prefill) .prefill else .decode, shape) orelse return error.BadShape;
+     half = !f32_out and tile.roundsAct(shape);
+     const out = try o.arena.take(m * n * @as(usize, if (half) 2 else 4));
+@@ -366,7 +367,10 @@ pub fn affineGroup(o: Ops, x: Tensor, ws: []const Affine, m: usize, outs: []Tens
+     var widest_w = ws[0];
+     widest_w.n = widest;
+     const fast = wmma12(o, x, ws, m);
+-    if (fast == null and z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
++    if (fast == null) {
++        for (ws) |w| if (w.packed_w12) return false;
++        if (z.affine.choose(.group, .decode, shapeOf(o, x, widest_w, m)) == null) return false;
++    }
+     var sides: [4]affine_launch.Side = undefined;
+     for (ws, outs[0..ws.len], sides[0..ws.len]) |w, *out, *side| {
+         out.* = .{ .ptr = try o.arena.take(m * w.n * 2), .kind = x.kind };
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 800f67f697..2beb0c2b6b 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -117,7 +117,8 @@ pub const Draft = struct {
+             .projected = &.{},
+         };
+         var probe_arena = hip.Arena.counting();
+-        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and e.ops(&probe_arena).l.affine.wmma12 != null;
++        const probe_ops = e.ops(&probe_arena);
++        const pack_w12 = e.act == .bf16 and streams * c.block <= 64 and !probe_ops.window and !probe_ops.prefill and probe_ops.fused() and probe_ops.l.affine.wmma12 != null;
+         d.w = try weights.loadWith(gpa, io, e.driver, dir, weights.Shape.of(c), pack_w12);
+         errdefer d.w.deinit();
+         const drafts = streams * (c.block - 1);
+-- 
+2.43.0
+

@@ -1,0 +1,25 @@
+From 224bb8d0e4c7513dc5f775d5edbecf11e34d998f Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 09:32:52 +0000
+Subject: [PATCH] server:comptime-tool-reply-in-recipient-test
+
+---
+ zig/src/server/recipient_reply_test.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index c6c64abc7f..6b4beb9be6 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -397,7 +397,7 @@ test "recipient replies: thinking off appends to=user<|message|> and keeps self
+ }
+ 
+ test "recipient replies: thinking off with tools omits to=user<|message|> so ATEM tool calls parse" {
+-    const tool_reply = " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
++    const tool_reply = comptime " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
+     const choices = [_][]const u8{ "", ",\"tool_choice\":\"required\"", ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}" };
+     for (choices) |tc| {
+         const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, "}" });
+-- 
+2.43.0
+

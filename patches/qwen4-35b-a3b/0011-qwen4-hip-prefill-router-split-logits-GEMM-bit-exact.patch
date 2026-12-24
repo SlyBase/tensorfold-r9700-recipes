@@ -1,0 +1,461 @@
+From e124be721d7b9b0d7dfb0a1854de18232d367d36 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:24:50 +0000
+Subject: [PATCH] qwen4 hip: prefill router split: logits GEMM (bit-exact WMMA
+ chain) + select-from-logits, M>16, K%128==0; routing in moe_exl3_route; test
+ router_split_verify
+
+---
+ zig/kernels/hip/exl3/exl3_hc_fused.hip        |   1 +
+ .../hip/exl3/exl3_moe_router_split.hpp        | 162 ++++++++++++++++++
+ .../core/contract/hip_records_exl3_fused.zig  |   2 +
+ zig/src/hip/kernel_tests.zig                  |   1 +
+ .../hip/kernel_tests/router_split_verify.zig  |  86 ++++++++++
+ zig/src/hip/launches/exl3_fused.zig           |   4 +
+ zig/src/hip/launches/exl3_w4a8_rot.zig        |  75 ++++++++
+ zig/src/hip/moe_exl3_route.zig                |  22 +++
+ 8 files changed, 353 insertions(+)
+ create mode 100644 zig/kernels/hip/exl3/exl3_moe_router_split.hpp
+ create mode 100644 zig/src/hip/kernel_tests/router_split_verify.zig
+
+diff --git a/zig/kernels/hip/exl3/exl3_hc_fused.hip b/zig/kernels/hip/exl3/exl3_hc_fused.hip
+index dc797e9746..c7b0c66d07 100644
+--- a/zig/kernels/hip/exl3/exl3_hc_fused.hip
++++ b/zig/kernels/hip/exl3/exl3_hc_fused.hip
+@@ -7,6 +7,7 @@
+ #include "exl3/exl3_hc_frag.hpp"
+ #include "exl3/exl3_hc_i8.hpp"
+ #include "exl3/exl3_moe_router.hpp"
++#include "exl3/exl3_moe_router_split.hpp"
+ #include "exl3/exl3_prologues.hpp"
+ #include "exl3/exl3_plain_wmma_w12.hpp"
+ 
+diff --git a/zig/kernels/hip/exl3/exl3_moe_router_split.hpp b/zig/kernels/hip/exl3/exl3_moe_router_split.hpp
+new file mode 100644
+index 0000000000..1e490640a7
+--- /dev/null
++++ b/zig/kernels/hip/exl3/exl3_moe_router_split.hpp
+@@ -0,0 +1,162 @@
++#pragma once
++
++// prefill (M > 16) router split into two kernels, bit-exact with tf_exl3_router_select_bf16.
++//   tf_exl3_router_logits_bf16:        logits[M, experts+1] = x[M,K] (bf16) x rows32[experts+1,K]^T (fp32 rows, exact bf16),
++//                                      one wave32 per (32 rows x 16 cols) tile, grid (cdiv(experts+1,16), cdiv(M,32)).
++//                                      Operands are read straight into WMMA fragments from global (no LDS); per output
++//                                      element the WMMA chain runs over K in the same order (ks=0 then ks=1 per 32-step)
++//                                      with the same bf16 operands as the 1-term bf16 kernel -> bit-identical logits.
++//   tf_exl3_router_select_from_logits: one wave per row, unchanged top-k / softmax / shared sigmoid epilogue
++//                                      (copied from router_select_epilogue::select_16), reading logits from global.
++
++#include "exl3/exl3_moe_router.hpp"
++
++namespace {
++
++struct Exl3RouterLogitsArgs {
++    const void* x;          // [M, K] bf16 (kind=2)
++    const float* rows32;    // [experts + 1, K] fp32 (exact bf16 values); last row is the shared gate
++    float* logits;          // [M, lstride] fp32, absolute row index
++    int M;
++    int K;                  // multiple of 128
++    int experts;            // routed experts (1..256)
++    int m0;
++    int m_count;
++    int lstride;            // >= experts + 1
++};
++
++struct Exl3RouterSelectLogitsArgs {
++    const float* logits;    // [M, lstride] fp32 (absolute row index)
++    int* pick;              // [M, pick_stride]
++    float* wts;             // [M, wts_stride]
++    float* shared_wt;       // [M] or nullptr
++    int experts;
++    int top_k;
++    int pick_stride;
++    int wts_stride;
++    int m0;
++    int m_count;
++    int lstride;
++};
++
++struct RtSplitFrag {
++    bf16x8 x0a, x0b, x1a, x1b;  // rows 0..15 / 16..31 of the wave tile, ks=0 / ks=1
++    bf16x8 wa, wb;              // expert column (c), ks=0 / ks=1
++};
++
++__device__ __forceinline__ bf16x8 rt_split_pack8(const float* p) {
++    const u32x2 l0 = pack4_bf16_exact(*gl(reinterpret_cast<const f32x4*>(p)));
++    const u32x2 h0 = pack4_bf16_exact(*gl(reinterpret_cast<const f32x4*>(p + 4)));
++    return __builtin_bit_cast(bf16x8, u32x4{l0[0], l0[1], h0[0], h0[1]});
++}
++
++}  // namespace
++
++extern "C" __global__ void __launch_bounds__(32)
++tf_exl3_router_logits_bf16(const Exl3RouterLogitsArgs a) {
++#if TF_DEVICE_WMMA_GFX12
++    const int lane = static_cast<int>(threadIdx.x);
++    const int c = lane & 15, h = lane >> 4;
++    const int ncols = a.experts + 1;
++    const int n0 = static_cast<int>(blockIdx.x) * 16;
++    const int r0 = a.m0 + static_cast<int>(blockIdx.y) * 32;
++    const int rows_end = min(a.M, a.m0 + a.m_count);
++    const int cnt = min(32, rows_end - r0);
++    if (cnt <= 0 || n0 >= ncols) return;
++
++    const int wcol = min(n0 + c, ncols - 1);
++    const uint16_t* x_base = static_cast<const uint16_t*>(a.x);
++    const uint16_t* xp0 = x_base + static_cast<long long>(r0 + min(c, cnt - 1)) * a.K + h * 8;
++    const uint16_t* xp1 = x_base + static_cast<long long>(r0 + min(16 + c, cnt - 1)) * a.K + h * 8;
++    const float* wp = a.rows32 + static_cast<long long>(wcol) * a.K + h * 8;
++
++    f32x8 acc0{}, acc1{};
++    const int steps = a.K / 32;
++    // Loads of 4 steps are issued before the WMMA chain of those 4 steps (latency hiding; no change of the K order).
++    for (int s = 0; s < steps; s += 4) {
++        RtSplitFrag f[4];
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            const int k = (s + u) * 32;
++            f[u].x0a = __builtin_bit_cast(bf16x8, *gl(reinterpret_cast<const u32x4*>(xp0 + k)));
++            f[u].x0b = __builtin_bit_cast(bf16x8, *gl(reinterpret_cast<const u32x4*>(xp0 + k + 16)));
++            f[u].x1a = __builtin_bit_cast(bf16x8, *gl(reinterpret_cast<const u32x4*>(xp1 + k)));
++            f[u].x1b = __builtin_bit_cast(bf16x8, *gl(reinterpret_cast<const u32x4*>(xp1 + k + 16)));
++            f[u].wa = rt_split_pack8(wp + k);
++            f[u].wb = rt_split_pack8(wp + k + 16);
++        }
++#pragma unroll
++        for (int u = 0; u < 4; ++u) {
++            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f[u].x0a, f[u].wa, acc0);
++            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f[u].x1a, f[u].wa, acc1);
++            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f[u].x0b, f[u].wb, acc0);
++            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(f[u].x1b, f[u].wb, acc1);
++        }
++    }
++
++    const int col = n0 + c;
++    if (col < ncols) {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int rl0 = 8 * h + e, rl1 = 16 + 8 * h + e;
++            if (rl0 < cnt) a.logits[static_cast<long long>(r0 + rl0) * a.lstride + col] = acc0[e];
++            if (rl1 < cnt) a.logits[static_cast<long long>(r0 + rl1) * a.lstride + col] = acc1[e];
++        }
++    }
++#else
++    (void)a;
++    __builtin_trap();
++#endif
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++tf_exl3_router_select_from_logits(const Exl3RouterSelectLogitsArgs a) {
++    const int wave = static_cast<int>(threadIdx.x) >> 5;
++    const int lane = static_cast<int>(threadIdx.x) & 31;
++    const int rl = static_cast<int>(blockIdx.x) * 8 + wave;
++    if (rl >= a.m_count) return;
++    const long long grow = a.m0 + rl;
++    const float* lr = a.logits + grow * a.lstride;
++
++    float v0 = (lane < a.experts) ? lr[lane] : -__builtin_inff();
++    float v1 = (lane + 32 < a.experts) ? lr[lane + 32] : -__builtin_inff();
++    float v2 = (lane + 64 < a.experts) ? lr[lane + 64] : -__builtin_inff();
++    float v3 = (lane + 96 < a.experts) ? lr[lane + 96] : -__builtin_inff();
++    float v4 = (lane + 128 < a.experts) ? lr[lane + 128] : -__builtin_inff();
++    float v5 = (lane + 160 < a.experts) ? lr[lane + 160] : -__builtin_inff();
++    float v6 = (lane + 192 < a.experts) ? lr[lane + 192] : -__builtin_inff();
++    float v7 = (lane + 224 < a.experts) ? lr[lane + 224] : -__builtin_inff();
++    const float sh_raw = lr[a.experts];
++
++    float my_v = -__builtin_inff();
++    int my_i = 0;
++    for (int k = 0; k < a.top_k; ++k) {
++        float bv = v0;
++        int bi = lane;
++        auto upd = [&](float val, int idx) {
++            if (val > bv || (val == bv && idx < bi)) { bv = val; bi = idx; }
++        };
++        upd(v1, lane + 32); upd(v2, lane + 64); upd(v3, lane + 96);
++        upd(v4, lane + 128); upd(v5, lane + 160); upd(v6, lane + 192); upd(v7, lane + 224);
++        wave_argmax_f32(bv, bi);
++        if (lane == k) { my_v = bv; my_i = bi; }
++        if (lane == bi) v0 = -__builtin_inff(); if (lane + 32 == bi) v1 = -__builtin_inff();
++        if (lane + 64 == bi) v2 = -__builtin_inff(); if (lane + 96 == bi) v3 = -__builtin_inff();
++        if (lane + 128 == bi) v4 = -__builtin_inff(); if (lane + 160 == bi) v5 = -__builtin_inff();
++        if (lane + 192 == bi) v6 = -__builtin_inff(); if (lane + 224 == bi) v7 = -__builtin_inff();
++    }
++    const float top0 = __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_readlane(static_cast<int>(__float_as_uint(my_v)), 0)));
++    const float my_ex = (lane < a.top_k) ? expf(my_v - top0) : 0.f;
++    const float total = wave_sum_f32(my_ex);
++    if (lane < a.top_k) {
++        a.pick[grow * a.pick_stride + lane] = my_i;
++        a.wts[grow * a.wts_stride + lane] = bf16_round_fast(my_ex / total);
++    }
++    if (lane == 0) {
++        const float g = bf16_round_fast(sh_raw);
++        const float sw = bf16_round_fast(1.f / (1.f + expf(-g)));
++        if (a.pick_stride > a.top_k) a.pick[grow * a.pick_stride + a.top_k] = a.experts;
++        if (a.wts_stride > a.top_k) a.wts[grow * a.wts_stride + a.top_k] = sw;
++        if (a.shared_wt != nullptr) a.shared_wt[grow] = sw;
++    }
++}
+diff --git a/zig/src/core/contract/hip_records_exl3_fused.zig b/zig/src/core/contract/hip_records_exl3_fused.zig
+index 814fb21c6d..e903305aa6 100644
+--- a/zig/src/core/contract/hip_records_exl3_fused.zig
++++ b/zig/src/core/contract/hip_records_exl3_fused.zig
+@@ -36,6 +36,8 @@ fn recGfx12(comptime image: []const u8, comptime symbol: []const u8, threads: u3
+ pub const records = [_]Record{
+     recGfx12("exl3_hc", "tf_exl3_router_select", 256, .{ 175, 48, 18432 }),
+     recGfx12("exl3_hc", "tf_exl3_router_select_bf16", 256, .{ 183, 48, 20480 }),
++    recGfx12("exl3_hc", "tf_exl3_router_logits_bf16", 32, .{ 96, 48, 0 }),
++    recGfx12("exl3_hc", "tf_exl3_router_select_from_logits", 256, .{ 96, 48, 0 }),
+     rec("exl3_hc", "tf_exl3_gnorm_rot_in", 128, 0, .{ .{ 28, 18, 2048 }, .{ 23, 22, 2048 }, .{ 23, 18, 2048 }, .{ 23, 17, 2048 } }),
+     recGfx12("exl3_hc", "tf_exl3_gnorm_rot_in_fp8", 128, .{ 28, 20, 2048 }),
+     rec("exl3_hc", "tf_exl3_attn_gate_rot_in", 128, 0, .{ .{ 19, 17, 0 }, .{ 19, 18, 0 }, .{ 19, 17, 0 }, .{ 19, 18, 0 } }),
+diff --git a/zig/src/hip/kernel_tests.zig b/zig/src/hip/kernel_tests.zig
+index b13f03ce5a..2f61f1ea84 100644
+--- a/zig/src/hip/kernel_tests.zig
++++ b/zig/src/hip/kernel_tests.zig
+@@ -95,6 +95,7 @@ test {
+     _ = @import("kernel_tests/lane_b2_hc_verify.zig");
+     _ = @import("kernel_tests/lane_a2_mm16.zig");
+     _ = @import("kernel_tests/router_verify.zig");
++    _ = @import("kernel_tests/router_split_verify.zig");
+     _ = @import("kernel_tests/lane_k2_moe_verify.zig");
+     _ = @import("kernel_tests/moe_decode_contract.zig");
+     _ = @import("kernel_tests/dsv41.zig");
+diff --git a/zig/src/hip/kernel_tests/router_split_verify.zig b/zig/src/hip/kernel_tests/router_split_verify.zig
+new file mode 100644
+index 0000000000..e0cbf35245
+--- /dev/null
++++ b/zig/src/hip/kernel_tests/router_split_verify.zig
+@@ -0,0 +1,86 @@
++//! prefill router split (logits GEMM + select from logits) vs the 1-term bf16 router_select kernel.
++//! pick must match exactly and wts must be bit-identical, for M in {17, 96, 512, 2048}.
++const std = @import("std");
++const rig = @import("rig.zig");
++const w4a8_rot = @import("../launches/exl3_w4a8_rot.zig");
++const Rig = rig.Rig;
++const gpa = rig.gpa;
++const at = rig.at;
++
++fn checkSplit(t: *Rig, m: usize, d: usize, e: usize, top_k: usize, seed: u64, timing: bool) !void {
++    var rng: rig.Rng = .{ .state = seed };
++    const slots = top_k + 1;
++    const hx = try gpa.alloc(u16, m * d);
++    defer gpa.free(hx);
++    for (hx) |*v| v.* = rig.bf16Bits(rng.unit());
++    const hr = try gpa.alloc(f32, (e + 1) * d);
++    defer gpa.free(hr);
++    for (hr) |*v| {
++        const b = rig.bf16Bits(rng.unit() * 0.5);
++        v.* = @bitCast(@as(u32, b) << 16);
++    }
++    var dx = try t.upload(hx);
++    defer dx.free();
++    var dr = try t.upload(hr);
++    defer dr.free();
++    var dpick_ref = try t.alloc(m * slots * 4);
++    defer dpick_ref.free();
++    var dwts_ref = try t.alloc(m * slots * 4);
++    defer dwts_ref.free();
++    var dpick_got = try t.alloc(m * slots * 4);
++    defer dpick_got.free();
++    var dwts_got = try t.alloc(m * slots * 4);
++    defer dwts_got.free();
++    var dlog = try t.alloc(m * (e + 1) * 4);
++    defer dlog.free();
++
++    const base: w4a8_rot.RouterSelectArgs = .{
++        .x = at(dx),
++        .rows32 = at(dr),
++        .rows16 = 0,
++        .pick = at(dpick_ref),
++        .wts = at(dwts_ref),
++        .shared_wt = 0,
++        .kind = 2,
++        .m = @intCast(m),
++        .k = @intCast(d),
++        .experts = @intCast(e),
++        .top_k = @intCast(top_k),
++        .pick_stride = @intCast(slots),
++        .wts_stride = @intCast(slots),
++        .m0 = 0,
++        .m_count = @intCast(m),
++    };
++    var got = base;
++    got.pick = at(dpick_got);
++    got.wts = at(dwts_got);
++
++    // Reference: existing bf16-exact 1-term kernel.
++    try w4a8_rot.routerSelectFast(&t.on, base, true, t.stream.handle);
++    try t.stream.synchronize();
++    // Candidate: new split path.
++    try w4a8_rot.routerSelectSplit(&t.on, got, at(dlog), t.stream.handle);
++    try t.stream.synchronize();
++
++    const pr = try rig.download(i32, dpick_ref);
++    defer gpa.free(pr);
++    const pg = try rig.download(i32, dpick_got);
++    defer gpa.free(pg);
++    try std.testing.expectEqualSlices(i32, pr[0 .. m * slots], pg[0 .. m * slots]);
++
++    const wr = try rig.download(u32, dwts_ref);
++    defer gpa.free(wr);
++    const wg = try rig.download(u32, dwts_got);
++    defer gpa.free(wg);
++    try std.testing.expectEqualSlices(u32, wr[0 .. m * slots], wg[0 .. m * slots]);
++    _ = timing;
++}
++
++test "router split: bit-exact vs router_select_bf16 (pick exact, wts bitwise) for M=17,96,512,2048" {
++    const t = try Rig.open(1 << 20);
++    defer t.close();
++    if (!t.on.dense.wmma12) return;
++    for ([_]usize{ 17, 96, 512, 2048 }) |m| {
++        try checkSplit(t, m, 2048, 256, 8, 0x27_0000 + m, false);
++    }
++}
+diff --git a/zig/src/hip/launches/exl3_fused.zig b/zig/src/hip/launches/exl3_fused.zig
+index 29890ea3bf..ee699c1875 100644
+--- a/zig/src/hip/launches/exl3_fused.zig
++++ b/zig/src/hip/launches/exl3_fused.zig
+@@ -56,6 +56,8 @@ pub const Fns = struct {
+     plain_wmma: Function,
+     router_select: Function,
+     router_select_bf16: Function,
++    router_logits_bf16: Function,
++    router_select_from_logits: Function,
+     plain_w12_128: Function,
+     plain_w12_64: Function,
+     gnorm_rot_in: Function,
+@@ -90,6 +92,8 @@ pub const Fns = struct {
+             .plain_wmma = try hc_mod.function("tf_exl3_plain_wmma"),
+             .router_select = try hc_mod.function("tf_exl3_router_select"),
+             .router_select_bf16 = try hc_mod.function("tf_exl3_router_select_bf16"),
++            .router_logits_bf16 = try hc_mod.function("tf_exl3_router_logits_bf16"),
++            .router_select_from_logits = try hc_mod.function("tf_exl3_router_select_from_logits"),
+             .plain_w12_128 = try hc_mod.function("tf_exl3_plain_w12_128"),
+             .plain_w12_64 = try hc_mod.function("tf_exl3_plain_w12_64"),
+             .gnorm_rot_in = try hc_mod.function("tf_exl3_gnorm_rot_in"),
+diff --git a/zig/src/hip/launches/exl3_w4a8_rot.zig b/zig/src/hip/launches/exl3_w4a8_rot.zig
+index 7133056297..08431fbbe8 100644
+--- a/zig/src/hip/launches/exl3_w4a8_rot.zig
++++ b/zig/src/hip/launches/exl3_w4a8_rot.zig
+@@ -231,6 +231,81 @@ pub fn routerSelect(l: *const Launcher, args: RouterSelectArgs, s: S) Error!void
+     return routerSelectFast(l, args, false, s);
+ }
+ 
++pub const RouterLogitsArgs = extern struct {
++    x: u64,
++    rows32: u64,
++    logits: u64,
++    m: c_int,
++    k: c_int,
++    experts: c_int,
++    m0: c_int,
++    m_count: c_int,
++    lstride: c_int,
++};
++
++pub const RouterSelectLogitsArgs = extern struct {
++    logits: u64,
++    pick: u64,
++    wts: u64,
++    shared_wt: u64,
++    experts: c_int,
++    top_k: c_int,
++    pick_stride: c_int,
++    wts_stride: c_int,
++    m0: c_int,
++    m_count: c_int,
++    lstride: c_int,
++};
++
++/// prefill router (M > 16, bf16 exact, K % 128 == 0): logits GEMM into `logits` (f32 [M, experts + 1], absolute rows)
++/// then top-k select. Bit-exact with routerSelectFast(.., bf16_exact = true). `logits` is caller scratch.
++pub fn routerSelectSplit(l: *const Launcher, args: RouterSelectArgs, logits: u64, s: S) Error!void {
++    if (args.m <= 16 or args.m0 < 0 or args.m_count <= 0 or @as(i64, args.m0) + args.m_count > args.m)
++        return invalid("exl3 router split");
++    if (args.k <= 0 or @rem(args.k, 128) != 0 or args.rows32 == 0 or logits == 0 or args.kind != 2)
++        return invalid("exl3 router split");
++    if (args.experts < 1 or args.experts > 256 or args.top_k < 1 or args.top_k > 31)
++        return invalid("exl3 router split shape");
++    if (args.pick_stride < args.top_k or args.wts_stride < args.top_k)
++        return invalid("exl3 router split stride");
++    const ncols: usize = @intCast(args.experts + 1);
++    const max_rows: usize = 65535 * 32;
++    var r: usize = @intCast(args.m0);
++    const stop = r + @as(usize, @intCast(args.m_count));
++    while (r < stop) {
++        const cnt = @min(max_rows, stop - r);
++        var la: Args = .{};
++        try la.add(RouterLogitsArgs{
++            .x = args.x,
++            .rows32 = args.rows32,
++            .logits = logits,
++            .m = args.m,
++            .k = args.k,
++            .experts = args.experts,
++            .m0 = @intCast(r),
++            .m_count = @intCast(cnt),
++            .lstride = @intCast(ncols),
++        });
++        try l.go(l.exl3_fused.router_logits_bf16, dim(cdiv(ncols, 16), cdiv(cnt, 32), 1), dim(32, 1, 1), 0, s, &la);
++        var sa: Args = .{};
++        try sa.add(RouterSelectLogitsArgs{
++            .logits = logits,
++            .pick = args.pick,
++            .wts = args.wts,
++            .shared_wt = args.shared_wt,
++            .experts = args.experts,
++            .top_k = args.top_k,
++            .pick_stride = args.pick_stride,
++            .wts_stride = args.wts_stride,
++            .m0 = @intCast(r),
++            .m_count = @intCast(cnt),
++            .lstride = @intCast(ncols),
++        });
++        try l.go(l.exl3_fused.router_select_from_logits, dim(cdiv(cnt, 8), 1, 1), dim(256, 1, 1), 0, s, &sa);
++        r += cnt;
++    }
++}
++
+ pub const AccFns = struct {
+     moe_down_acc_k8: Function,
+     moe_down_acc_k10: Function,
+diff --git a/zig/src/hip/moe_exl3_route.zig b/zig/src/hip/moe_exl3_route.zig
+index 46a80ba845..a60d91e733 100644
+--- a/zig/src/hip/moe_exl3_route.zig
++++ b/zig/src/hip/moe_exl3_route.zig
+@@ -19,6 +19,28 @@ pub fn routeAndSelect(o: Ops, r: Routed, x: Tensor, rows: usize, d: usize, pick:
+     const experts = r.count();
+     const slots = r.top_k + 1;
+     if (canRouterSelect(o, x, experts, d, r.top_k)) {
++        if (rows > 16 and r.bf16_exact and d % 128 == 0) {
++            // prefill split (logits GEMM + select), bit-exact with the 1-term bf16 kernel.
++            const logits = try o.arena.of(f32, rows * (experts + 1));
++            try w4a8_rot.routerSelectSplit(o.l, .{
++                .x = x.ptr,
++                .rows32 = r.rows32,
++                .rows16 = 0,
++                .pick = pick,
++                .wts = wts,
++                .shared_wt = 0,
++                .kind = @backingInt(x.kind),
++                .m = @intCast(rows),
++                .k = @intCast(d),
++                .experts = @intCast(experts),
++                .top_k = @intCast(r.top_k),
++                .pick_stride = @intCast(pick_stride),
++                .wts_stride = @intCast(slots),
++                .m0 = 0,
++                .m_count = @intCast(rows),
++            }, logits, o.stream);
++            return;
++        }
+         try w4a8_rot.routerSelectFast(o.l, .{
+             .x = x.ptr,
+             .rows32 = r.rows32,
+-- 
+2.43.0
+

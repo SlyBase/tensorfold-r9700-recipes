@@ -1,0 +1,673 @@
+From 37f9688aeb990039b578836c3d8ec8b574266f6b Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:03:45 +0000
+Subject: [PATCH] qwen4 hip: add opt-in vision prompt-cache skip and encoder
+ output cache (TF_R1_VCACHE)
+
+---
+ zig/src/families/flashnext/hip/lanes.zig      |  11 +-
+ .../families/flashnext/hip/lanes_states.zig   | 108 +++++++-
+ zig/src/families/flashnext/hip/media.zig      |   2 +-
+ zig/src/families/flashnext/hip/vision.zig     |  97 ++++++-
+ .../families/flashnext/hip/vision_cache.zig   | 243 ++++++++++++++++++
+ .../families/flashnext/hip/vision_rows.zig    |  44 ++++
+ 6 files changed, 483 insertions(+), 22 deletions(-)
+ create mode 100644 zig/src/families/flashnext/hip/vision_cache.zig
+ create mode 100644 zig/src/families/flashnext/hip/vision_rows.zig
+
+diff --git a/zig/src/families/flashnext/hip/lanes.zig b/zig/src/families/flashnext/hip/lanes.zig
+index d3f00a91ca..af9167b30b 100644
+--- a/zig/src/families/flashnext/hip/lanes.zig
++++ b/zig/src/families/flashnext/hip/lanes.zig
+@@ -300,7 +300,11 @@ pub const Fx = struct {
+         const drafts = s.drafts and f.drafts > 0 and m.taps.n == 0;
+         var head: ?cache.Caches = if (m.mtp) |*h| (if (drafts) try head_mod.cachesPolicy(f.gpa, &e.driver, h, total, e.act, e.eos, e.o.policy) else null) else null;
+         errdefer if (head) |*h| h.deinit(f.gpa);
+-        var vreq: ?vision.Request = if (s.images.len > 0) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
++        // TF_R1_VCACHE=1 (0023 port): image streams resume the prompt cache, and their vision request is built after
++        // the resume point is known. Any other value keeps the base order: request first, prompt cache for text only.
++        const prefix = vision.vcacheMode() == .prefix;
++        if (prefix and s.images.len > 0 and e.vision == null) return error.VisionDisabled;
++        var vreq: ?vision.Request = if (s.images.len > 0 and !prefix) try vision.Request.initCancelable(e.vision orelse return error.VisionDisabled, s.images, prompt, s.cancel_check) else null;
+         errdefer if (vreq) |*v| v.deinit();
+         var streams = try hip.DeviceBuffer.alloc(&e.driver, cache.max_window * m.dims.wide() * m.act.size());
+         errdefer streams.free();
+@@ -310,7 +314,10 @@ pub const Fx = struct {
+         gop.value_ptr.* = lane;
+         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
+         const fill = &lane.fill.?;
+-        if (s.images.len == 0) {
++        if (prefix) {
++            states.begin(f, s, lane, prompt, fill);
++            if (s.images.len > 0) lane.vision = try vision.Request.initCancelableFrom(e.vision.?, s.images, prompt, fill.at, s.cancel_check);
++        } else if (s.images.len == 0) {
+             if (f.store) |*st| {
+                 var arena: std.heap.ArenaAllocator = .init(f.gpa);
+                 defer arena.deinit();
+diff --git a/zig/src/families/flashnext/hip/lanes_states.zig b/zig/src/families/flashnext/hip/lanes_states.zig
+index bd84a71c5c..b2ca5fd81d 100644
+--- a/zig/src/families/flashnext/hip/lanes_states.zig
++++ b/zig/src/families/flashnext/hip/lanes_states.zig
+@@ -1,11 +1,15 @@
+ //! The prompt cache's hooks for Flash Next's lanes: a kept state's bytes, its save, restore and drop on every rank.
+ const std = @import("std");
++const builtin = @import("builtin");
+ const cache = @import("cache.zig");
+ const snapshot = @import("snapshot.zig");
+ const worker = @import("worker.zig");
+ const lanes = @import("lanes.zig");
+-const Stream = @import("lanes").Stream;
++const lanes_mod = @import("lanes");
++const Stream = lanes_mod.Stream;
++const Image = lanes_mod.stream.Image;
+ const pc = @import("engine_api").prompt_cache;
++const vision = @import("vision.zig");
+ 
+ const Fx = lanes.Fx;
+ const Lane = lanes.Lane;
+@@ -22,7 +26,90 @@ pub const Keeps = struct {
+     kept0: u64,
+ };
+ 
++/// Restores the longest matching cached prefix for `s` into `lane` and populates `fill`.
++/// Called for every stream under TF_R1_VCACHE=1 only; image streams restore only single-rank with key == prompt.
++pub fn begin(f: *Fx, s: *Stream, lane: *Lane, prompt: []const u32, fill: *lanes.Fill) void {
++    if (s.images.len != 0 and (f.link != null or s.key.len != prompt.len)) {
++        if (!builtin.is_test and f.link == null and f.store != null) std.log.info(
++            "prompt cache: vision skipped (key_len={d} prompt_len={d} images={d})",
++            .{ s.key.len, prompt.len, s.images.len },
++        );
++        return;
++    }
++    const st = if (f.store) |*st| st else return;
++    var arena: std.heap.ArenaAllocator = .init(f.gpa);
++    defer arena.deinit();
++    const previous_salt = st.salt;
++    st.salt = s.cache_salt;
++    defer st.salt = previous_salt;
++    const previous_images = st.image_query;
++    st.image_query = if (s.images.len != 0) s.images else null;
++    defer st.image_query = previous_images;
++    fill.kept0 = st.counts.kept;
++    const key = if (s.key.len != 0) s.key else prompt;
++    const plan = st.begin(arena.allocator(), key, s.history_len, s.shared_prefixes, &.{}, lane, &.{}) catch pc.Plan{};
++    fill.at = plan.from;
++    fill.from = plan.from;
++    fill.count = @min(plan.marks.len, fill.stops.len);
++    for (plan.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
++    if (s.images.len != 0) noteVisionMiss(st, key, s.images, plan);
++}
++
++fn noteVisionMiss(st: *const pc.Store, key: []const u32, images: []const Image, plan: pc.Plan) void {
++    if (builtin.is_test) return;
++    const w = plan.why;
++    const log_it = switch (w.reason) {
++        .image_changed, .frame_changed, .restore_failed, .bypass => true,
++        .none, .cold, .too_short, .between_marks, .ends_inside, .off_grid => false,
++        else => plan.from == 0 or w.lost() >= 64,
++    };
++    if (!log_it) return;
++    var best: ?*const pc.Entry = null;
++    var best_shared: usize = 0;
++    for (st.entries.items) |e| {
++        if (e.expired or e.salt != st.salt or e.at <= plan.from) continue;
++        const d = std.mem.indexOfDiff(u32, e.tokens, key) orelse @min(e.tokens.len, key.len);
++        if (d > best_shared or (d == best_shared and best != null and e.at > best.?.at)) {
++            best = e;
++            best_shared = d;
++        }
++    }
++    const e = best orelse {
++        std.log.info(
++            "prompt cache: vision miss reason={s} prompt={d} resumed={d} shared={d} images={d}",
++            .{ @tagName(w.reason), key.len, plan.from, w.shared, images.len },
++        );
++        return;
++    };
++    var idx: usize = 0;
++    for (images) |im| {
++        if (im.at >= e.tokens.len) break;
++        if (idx >= e.images.len) {
++            std.log.info(
++                "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} img_diff=extra[{d}]@{{{d},{d},0x{x}}}",
++                .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx, im.at, im.tokens, im.hash },
++            );
++            return;
++        }
++        const k = e.images[idx];
++        if (k.at != im.at or k.tokens != im.tokens or k.gh != im.gh or k.gw != im.gw or k.hash != im.hash) {
++            std.log.info(
++                "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} img_diff=[{d}] kept={{{d},{d},0x{x}}} got={{{d},{d},0x{x}}}",
++                .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx, k.at, k.tokens, k.hash, im.at, im.tokens, im.hash },
++            );
++            return;
++        }
++        idx += 1;
++    }
++    std.log.info(
++        "prompt cache: vision miss reason={s} prompt={d} cached_len={d} resumed={d} diff_at={d} images={d} kept_images={d} matched_prefix_images={d}",
++        .{ @tagName(w.reason), key.len, e.tokens.len, plan.from, best_shared, images.len, e.images.len, idx },
++    );
++}
++
+ /// The keeps a prompt chunk left (Fx.keeps) saved, before any step that writes a stream's caches or window.
++/// Base mode (TF_R1_VCACHE unset or enc): unchanged saves. Prefix mode: image rows are saved only with their identity
++/// (keepBornImages) and only where begin can restore them.
+ pub fn settle(f: *Fx) void {
+     const k = f.keeps orelse return;
+     f.keeps = null;
+@@ -33,12 +120,21 @@ pub fn settle(f: *Fx) void {
+     const previous_salt = st.salt;
+     st.salt = k.s.cache_salt;
+     defer st.salt = previous_salt;
+-    for (k.marks[0..k.n]) |mk| {
+-        f.marked = mk;
+-        _ = st.keep(key, @intCast(mk.at), k.lane, &.{}, &.{});
++    if (vision.vcacheMode() != .prefix) {
++        for (k.marks[0..k.n]) |mk| {
++            f.marked = mk;
++            _ = st.keep(key, @intCast(mk.at), k.lane, &.{}, &.{});
++        }
++        f.marked = null; // a kept row at the chunk's end saves the live caches
++        if (k.live) |at| _ = st.keep(key, @intCast(at), k.lane, &.{}, &.{});
++    } else if (k.s.images.len == 0 or (f.link == null and k.s.key.len == prompt.len)) {
++        for (k.marks[0..k.n]) |mk| {
++            f.marked = mk;
++            _ = st.keepBornImages(key, @intCast(key.len), @intCast(mk.at), k.lane, &.{}, &.{}, k.s.images);
++        }
++        f.marked = null; // a kept row at the chunk's end saves the live caches
++        if (k.live) |at| _ = st.keepBornImages(key, @intCast(key.len), @intCast(at), k.lane, &.{}, &.{}, k.s.images);
+     }
+-    f.marked = null; // a kept row at the chunk's end saves the live caches
+-    if (k.live) |at| _ = st.keep(key, @intCast(at), k.lane, &.{}, &.{});
+     if (k.last) st.report(prompt.len, @intCast(k.from), st.counts.kept - k.kept0, std.Io.Timestamp.now(f.e.io, .awake).nanoseconds);
+ }
+ 
+diff --git a/zig/src/families/flashnext/hip/media.zig b/zig/src/families/flashnext/hip/media.zig
+index 4ccfe9ea65..5dbd9ab722 100644
+--- a/zig/src/families/flashnext/hip/media.zig
++++ b/zig/src/families/flashnext/hip/media.zig
+@@ -12,7 +12,7 @@ pub const MediaView = struct {
+ 
+     /// Replaces image placeholder rows in `out` (repeated `copies` times per row) with encoded features.
+     pub fn inject(m: MediaView, s: hip.Stream, out: u64, at: usize, rows: usize, copies: usize) !void {
+-        if (at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
++        if (m.features == 0 or at >= m.n or rows == 0 or m.width == 0 or copies == 0) return;
+         const gy = (m.width * copies + 255) / 256;
+         var args: hip.launch.Args = .{};
+         try args.add(m.features);
+diff --git a/zig/src/families/flashnext/hip/vision.zig b/zig/src/families/flashnext/hip/vision.zig
+index 7a241bf0cf..0a8a3413b8 100644
+--- a/zig/src/families/flashnext/hip/vision.zig
++++ b/zig/src/families/flashnext/hip/vision.zig
+@@ -1,5 +1,6 @@
+ //! Flash Next HIP vision tower and request-owned image rows + M-RoPE positions (Qwen4 / Qwen-VL).
+ const std = @import("std");
++const builtin = @import("builtin");
+ const hip = @import("hip");
+ const core = @import("core");
+ const api = @import("engine_api");
+@@ -8,10 +9,29 @@ const shared = @import("qwen_hip_vision");
+ const CancelCheck = @import("lanes").stream.CancelCheck;
+ const cancels = @import("hip_serve").cancel;
+ const vl = core.qwen_vl;
++const vision_rows = @import("vision_rows.zig");
++const vision_cache = @import("vision_cache.zig");
+ 
+ /// Borrowed device pointers for one image-bearing stream's forward and MTP head passes.
+ pub const MediaView = @import("media.zig").MediaView;
+ 
++/// TF_R1_VCACHE. Unset or 0: unchanged path. 1: the 0023 port (images inside a restored prompt-cache prefix
++/// are not encoded; needs the prompt cache, which restores KV). enc: encoder-output cache only (no KV reuse).
++pub const VcacheMode = enum { off, prefix, enc };
++
++pub fn vcacheMode() VcacheMode {
++    const raw = std.c.getenv("TF_R1_VCACHE") orelse return .off;
++    const s = std.mem.span(raw);
++    if (std.mem.eql(u8, s, "1")) return .prefix;
++    if (std.mem.eql(u8, s, "enc")) return .enc;
++    return .off;
++}
++
++fn envUsize(name: [*:0]const u8, default: usize) usize {
++    const raw = std.c.getenv(name) orelse return default;
++    return std.fmt.parseInt(usize, std.mem.span(raw), 10) catch default;
++}
++
+ pub const Vision = struct {
+     gpa: std.mem.Allocator,
+     io: std.Io,
+@@ -20,6 +40,9 @@ pub const Vision = struct {
+     limits: api.VisionOpen,
+     markers: [3]u32,
+     tower: *shared.Tower,
++    /// Host-side encoder-output cache (TF_R1_VCACHE=enc only); null in every other mode.
++    enc: ?vision_cache.Cache = null,
++    enc_params: vision_cache.Key = @splat(0),
+     pub const explain = vl.geometry.problem;
+ 
+     pub fn config(a: std.mem.Allocator, io: std.Io, dir: []const u8) !struct { c: vl.Config, video_token: ?u32 } {
+@@ -86,6 +109,19 @@ pub const Vision = struct {
+             .markers = .{ c.vision_start, c.image_token, c.vision_end },
+             .tower = try shared.Tower.init(a, io, r, s, lib, dir, c, capacity),
+         };
++        if (vcacheMode() == .enc) {
++            const mb = envUsize("TF_R1_VCACHE_MB", 256);
++            v.enc = vision_cache.Cache.init(a, io, mb << 20, envUsize("TF_R1_VCACHE_N", 64));
++            v.enc_params = vision_cache.paramsDigest(&.{
++                dir,
++                std.mem.asBytes(&c.out_hidden),
++                std.mem.asBytes(&c.patch),
++                std.mem.asBytes(&c.merge),
++                std.mem.asBytes(&c.temporal),
++                std.mem.asBytes(&limits.image_tokens),
++                std.mem.asBytes(&limits.max_images),
++            });
++        }
+         return v;
+     }
+ 
+@@ -113,6 +149,7 @@ pub const Vision = struct {
+     }
+ 
+     pub fn deinit(v: *Vision) void {
++        if (v.enc) |*e| e.deinit();
+         v.tower.deinit();
+         v.gpa.destroy(v);
+     }
+@@ -165,39 +202,50 @@ pub const Request = struct {
+         images: []const lanes.stream.Image,
+         prompt: []const u32,
+         cancel: ?CancelCheck,
++    ) !Request {
++        return initCancelableFrom(v, images, prompt, 0, cancel);
++    }
++
++    /// Plans M-RoPE across every image, and allocates/encodes only images with rows at or past `from`.
++    /// `from` = 0 is the base path (every image encoded, identical rows and kernels).
++    pub fn initCancelableFrom(
++        v: *Vision,
++        images: []const lanes.stream.Image,
++        prompt: []const u32,
++        from: usize,
++        cancel: ?CancelCheck,
+     ) !Request {
+         try cancels.poll(cancel);
+         const c = v.c;
+         const planned = try plan(c, v.video_token, v.limits, images, prompt);
+-        var features = try hip.DeviceBuffer.alloc(v.tower.r, planned.rows * c.out_hidden * 2);
++        const host_src = try v.gpa.alloc(i32, prompt.len);
++        defer v.gpa.free(host_src);
++        const encode_rows = vision_rows.fillSources(images, from, host_src);
++        var features = try hip.DeviceBuffer.alloc(v.tower.r, encode_rows * c.out_hidden * 2);
+         errdefer features.free();
+         var src_buf = try hip.DeviceBuffer.alloc(v.tower.r, prompt.len * 4);
+         errdefer src_buf.free();
+         var rope_buf = try hip.DeviceBuffer.alloc(v.tower.r, prompt.len * 3 * 4);
+         errdefer rope_buf.free();
+-        const host_src = try v.gpa.alloc(i32, prompt.len);
+-        defer v.gpa.free(host_src);
+-        @memset(host_src, -1);
+-        var feat_idx: i32 = 0;
+-        for (images) |im| {
+-            for (0..im.tokens) |k| {
+-                host_src[im.at + k] = feat_idx;
+-                feat_idx += 1;
+-            }
+-        }
+         const host_pos = try v.gpa.alloc([3]i32, prompt.len);
+         defer v.gpa.free(host_pos);
+         for (host_pos, 0..) |*p, i| p.* = planned.layout.position(@intCast(i));
+         try src_buf.upload(0, std.mem.sliceAsBytes(host_src));
+         try rope_buf.upload(0, std.mem.sliceAsBytes(host_pos));
+         var at: usize = 0;
++        var encoded: usize = 0;
+         errdefer v.tower.s.synchronize() catch @panic("Flash Next HIP image request did not drain");
+         for (images) |im| {
++            if (!vision_rows.needsEncode(im, from)) continue;
+             try cancels.poll(cancel);
+-            const out = features.base() + at * c.out_hidden * 2;
+-            try v.tower.encodeCancelable(im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, out, cancel);
++            try encodeOne(v, im, features, at, cancel);
+             at += im.tokens;
++            encoded += 1;
+         }
++        if (!builtin.is_test and from != 0) std.log.info(
++            "flash next vision: encoded {d}/{d} images ({d} rows, skipped {d} before from={d})",
++            .{ encoded, images.len, encode_rows, images.len - encoded, from },
++        );
+         return .{
+             .features = features,
+             .src = src_buf,
+@@ -228,6 +276,29 @@ pub const Request = struct {
+     }
+ };
+ 
++pub const needsEncode = vision_rows.needsEncode;
++pub const fillSources = vision_rows.fillSources;
++
++/// One image's tower call into its feature rows at row `at`. With TF_R1_VCACHE=enc, identical pixels, grid,
++/// token count, content size and tower parameters reuse the host copy of the encoder's bf16 output; a miss
++/// runs the unchanged encoder and stores its bytes. The cache never holds KV, prefill or decode state.
++fn encodeOne(v: *Vision, im: lanes.stream.Image, features: hip.DeviceBuffer, at: usize, cancel: ?CancelCheck) !void {
++    const off = at * v.c.out_hidden * 2;
++    const out = features.base() + off;
++    if (v.enc) |*ec| {
++        const len = @as(usize, im.tokens) * v.c.out_hidden * 2;
++        const k = vision_cache.key(v.enc_params, im.pixels, im.gh, im.gw, im.tokens, im.content_size);
++        const buf = try v.gpa.alloc(u8, len);
++        defer v.gpa.free(buf);
++        if (ec.get(k, buf)) return features.upload(off, buf);
++        try v.tower.encodeCancelable(im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, out, cancel);
++        try features.download(off, buf);
++        ec.put(k, buf) catch {};
++        return;
++    }
++    return v.tower.encodeCancelable(im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, out, cancel);
++}
++
+ pub fn plan(
+     c: vl.Config,
+     video_token: ?u32,
+diff --git a/zig/src/families/flashnext/hip/vision_cache.zig b/zig/src/families/flashnext/hip/vision_cache.zig
+new file mode 100644
+index 0000000000..1f0eb0e03c
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/vision_cache.zig
+@@ -0,0 +1,243 @@
++//! Host-side cache of vision-tower outputs (encoder results only: never KV, prefill or decode state).
++//! Key: SHA-256 over the encoder parameter digest, the image's grid, token count, content size and the
++//! exact f32 pixel bytes. Bounded by bytes and entries, LRU eviction, mutex-guarded. Pure Zig: host-testable.
++const std = @import("std");
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++pub const Key = [32]u8;
++
++/// Identity of one encoder call. `params` must digest everything constant for the tower in this process.
++pub fn key(params: Key, pixels: []const f32, gh: u32, gw: u32, tokens: u32, content: ?[2]u32) Key {
++    var h = Sha256.init(.{});
++    h.update(&params);
++    var meta: [1 + 4 * 6 + 8]u8 = undefined;
++    meta[0] = if (content != null) 1 else 0;
++    const c = content orelse [2]u32{ 0, 0 };
++    const fields = [_]u32{ gh, gw, tokens, c[0], c[1], @truncate(pixels.len) };
++    for (fields, 0..) |f, i| std.mem.writeInt(u32, meta[1 + 4 * i ..][0..4], f, .little);
++    std.mem.writeInt(u64, meta[1 + 4 * 6 ..][0..8], pixels.len, .little);
++    h.update(&meta);
++    h.update(std.mem.sliceAsBytes(pixels));
++    var out: Key = undefined;
++    h.final(&out);
++    return out;
++}
++
++/// Digest of the per-tower constants (directory, widths, budgets) a cache is only valid under.
++pub fn paramsDigest(parts: []const []const u8) Key {
++    var h = Sha256.init(.{});
++    for (parts) |p| {
++        var len: [8]u8 = undefined;
++        std.mem.writeInt(u64, &len, p.len, .little);
++        h.update(&len);
++        h.update(p);
++    }
++    var out: Key = undefined;
++    h.final(&out);
++    return out;
++}
++
++pub const Cache = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    mutex: std.Io.Mutex = .init,
++    budget: usize,
++    max_entries: usize,
++    used: usize = 0,
++    tick: u64 = 0,
++    entries: std.ArrayList(Entry) = .empty,
++    hits: u64 = 0,
++    misses: u64 = 0,
++    evictions: u64 = 0,
++
++    const Entry = struct { key: Key, bytes: []u8, last: u64 };
++
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, budget: usize, max_entries: usize) Cache {
++        return .{ .gpa = gpa, .io = io, .budget = budget, .max_entries = max_entries };
++    }
++
++    pub fn deinit(c: *Cache) void {
++        for (c.entries.items) |e| c.gpa.free(e.bytes);
++        c.entries.deinit(c.gpa);
++        c.* = undefined;
++    }
++
++    /// Copies the cached bytes for `k` into `dst` when present and of the same length.
++    pub fn get(c: *Cache, k: Key, dst: []u8) bool {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        c.tick += 1;
++        for (c.entries.items) |*e| {
++            if (!std.mem.eql(u8, &e.key, &k)) continue;
++            if (e.bytes.len != dst.len) break;
++            @memcpy(dst, e.bytes);
++            e.last = c.tick;
++            c.hits += 1;
++            return true;
++        }
++        c.misses += 1;
++        return false;
++    }
++
++    /// Stores a copy of `bytes`. Oversized entries are skipped; a full cache evicts least recently used first.
++    pub fn put(c: *Cache, k: Key, bytes: []const u8) !void {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        c.tick += 1;
++        if (c.max_entries == 0 or bytes.len > c.budget) return;
++        for (c.entries.items) |*e| {
++            if (std.mem.eql(u8, &e.key, &k)) {
++                e.last = c.tick;
++                return;
++            }
++        }
++        while (c.entries.items.len > 0 and (c.used + bytes.len > c.budget or c.entries.items.len >= c.max_entries))
++            c.evictLru();
++        const copy = try c.gpa.dupe(u8, bytes);
++        errdefer c.gpa.free(copy);
++        try c.entries.append(c.gpa, .{ .key = k, .bytes = copy, .last = c.tick });
++        c.used += bytes.len;
++    }
++
++    fn evictLru(c: *Cache) void {
++        var at: usize = 0;
++        for (c.entries.items, 0..) |e, i| {
++            if (e.last < c.entries.items[at].last) at = i;
++        }
++        const e = c.entries.swapRemove(at);
++        c.used -= e.bytes.len;
++        c.gpa.free(e.bytes);
++        c.evictions += 1;
++    }
++
++    pub fn count(c: *Cache) usize {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        return c.entries.items.len;
++    }
++
++    pub fn usedBytes(c: *Cache) usize {
++        c.mutex.lockUncancelable(c.io);
++        defer c.mutex.unlock(c.io);
++        return c.used;
++    }
++};
++
++const testing = std.testing;
++
++fn testParams() Key {
++    return paramsDigest(&.{ "tower-dir", "2048" });
++}
++
++test "vision cache key: identical inputs agree, every encoder-relevant field changes it" {
++    const p = testParams();
++    const px = [_]f32{ 0.5, -1.0, 2.0, 3.0 };
++    const base = key(p, &px, 4, 6, 6, null);
++    try testing.expectEqualSlices(u8, &base, &key(p, &px, 4, 6, 6, null));
++    // one flipped mantissa bit in one pixel
++    var px2 = px;
++    px2[2] = @bitCast(@as(u32, @bitCast(px[2])) ^ 1);
++    try testing.expect(!std.mem.eql(u8, &base, &key(p, &px2, 4, 6, 6, null)));
++    // -0.0 and +0.0 are different bytes, so different keys (no silent merge)
++    var pz = px;
++    pz[0] = -0.0;
++    var pn = px;
++    pn[0] = 0.0;
++    try testing.expect(!std.mem.eql(u8, &key(p, &pz, 4, 6, 6, null), &key(p, &pn, 4, 6, 6, null)));
++    // grid, tokens, content size, pixel count and params each matter
++    try testing.expect(!std.mem.eql(u8, &base, &key(p, &px, 6, 4, 6, null)));
++    try testing.expect(!std.mem.eql(u8, &base, &key(p, &px, 4, 6, 5, null)));
++    try testing.expect(!std.mem.eql(u8, &base, &key(p, &px, 4, 6, 6, .{ 3, 3 })));
++    try testing.expect(!std.mem.eql(u8, &base, &key(p, px[0..2], 4, 6, 6, null)));
++    try testing.expect(!std.mem.eql(u8, &base, &key(paramsDigest(&.{ "tower-dir", "4096" }), &px, 4, 6, 6, null)));
++    // params are length-prefixed: ("ab","c") and ("a","bc") differ
++    try testing.expect(!std.mem.eql(u8, &paramsDigest(&.{ "ab", "c" }), &paramsDigest(&.{ "a", "bc" })));
++}
++
++test "vision cache: round trip returns exact bytes; length mismatch is a miss" {
++    var c = Cache.init(testing.allocator, testing.io, 1024, 8);
++    defer c.deinit();
++    const k = key(testParams(), &.{1.0}, 1, 1, 1, null);
++    var dst: [4]u8 = undefined;
++    try testing.expect(!c.get(k, &dst));
++    try c.put(k, &.{ 9, 8, 7, 6 });
++    try testing.expect(c.get(k, &dst));
++    try testing.expectEqualSlices(u8, &.{ 9, 8, 7, 6 }, &dst);
++    var small: [3]u8 = undefined;
++    try testing.expect(!c.get(k, &small));
++    try testing.expectEqual(@as(u64, 1), c.hits);
++    try testing.expectEqual(@as(u64, 2), c.misses); // the first lookup and the length mismatch
++}
++
++test "vision cache: byte budget evicts least recently used, touch protects" {
++    var c = Cache.init(testing.allocator, testing.io, 32, 8);
++    defer c.deinit();
++    const ka: Key = @splat(1);
++    const kb: Key = @splat(2);
++    const kc: Key = @splat(3);
++    const blob: [16]u8 = @splat(0xAB);
++    try c.put(ka, &blob);
++    try c.put(kb, &blob);
++    try testing.expectEqual(@as(usize, 32), c.usedBytes());
++    var dst: [16]u8 = undefined;
++    try testing.expect(c.get(ka, &dst)); // A is now more recent than B
++    try c.put(kc, &blob); // 48 > 32: evicts B
++    try testing.expectEqual(@as(u64, 1), c.evictions);
++    try testing.expect(!c.get(kb, &dst));
++    try testing.expect(c.get(ka, &dst));
++    try testing.expect(c.get(kc, &dst));
++    try testing.expectEqual(@as(usize, 32), c.usedBytes());
++}
++
++test "vision cache: entry cap, oversized skip, duplicate put does not double-count" {
++    var c = Cache.init(testing.allocator, testing.io, 1000, 2);
++    defer c.deinit();
++    const k1: Key = @splat(1);
++    const k2: Key = @splat(2);
++    const k3: Key = @splat(3);
++    try c.put(k1, &.{ 1, 2 });
++    try c.put(k1, &.{ 1, 2 });
++    try testing.expectEqual(@as(usize, 2), c.usedBytes());
++    try c.put(k2, &.{ 3, 4 });
++    try c.put(k3, &.{ 5, 6 }); // entry cap 2: evicts k1 (oldest)
++    try testing.expectEqual(@as(usize, 2), c.count());
++    var dst: [2]u8 = undefined;
++    try testing.expect(!c.get(k1, &dst));
++    try testing.expect(c.get(k3, &dst));
++
++    var tiny = Cache.init(testing.allocator, testing.io, 4, 8);
++    defer tiny.deinit();
++    try tiny.put(k1, &.{ 1, 2, 3, 4, 5 }); // larger than the whole budget: not stored
++    try testing.expectEqual(@as(usize, 0), tiny.count());
++    var none = Cache.init(testing.allocator, testing.io, 100, 0);
++    defer none.deinit();
++    try none.put(k1, &.{1});
++    try testing.expectEqual(@as(usize, 0), none.count());
++}
++
++test "vision cache: concurrent put/get keeps accounting consistent" {
++    var c = Cache.init(testing.allocator, testing.io, 64, 4);
++    defer c.deinit();
++    const Worker = struct {
++        fn run(cache: *Cache, id: u8) void {
++            var dst: [8]u8 = undefined;
++            var i: u8 = 0;
++            while (i < 200) : (i += 1) {
++                var k: Key = @splat(0);
++                k[0] = i % 7;
++                k[1] = id;
++                _ = cache.get(k, &dst);
++                const val: [8]u8 = @splat(i);
++                cache.put(k, &val) catch {};
++            }
++        }
++    };
++    var threads: [4]std.Thread = undefined;
++    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &c, @as(u8, @intCast(i)) });
++    for (threads) |t| t.join();
++    try testing.expect(c.usedBytes() <= 64);
++    try testing.expect(c.count() <= 4);
++    var sum: usize = 0;
++    for (c.entries.items) |e| sum += e.bytes.len;
++    try testing.expectEqual(c.usedBytes(), sum);
++}
+diff --git a/zig/src/families/flashnext/hip/vision_rows.zig b/zig/src/families/flashnext/hip/vision_rows.zig
+new file mode 100644
+index 0000000000..65a73917e1
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/vision_rows.zig
+@@ -0,0 +1,44 @@
++//! Row bookkeeping for the vision prompt-cache skip (0023 port). Pure: no HIP imports, host-testable.
++const std = @import("std");
++
++/// Whether `im` extends at or past the prompt-cache resume position `from`.
++pub fn needsEncode(im: anytype, from: usize) bool {
++    return @as(usize, im.at) + im.tokens > from;
++}
++
++/// Maps prompt rows at or past `from` to packed feature rows (-1 elsewhere) and returns total encoded rows.
++pub fn fillSources(images: anytype, from: usize, dst: []i32) usize {
++    @memset(dst, -1);
++    var feat_idx: i32 = 0;
++    for (images) |im| {
++        if (!needsEncode(im, from)) continue;
++        for (0..im.tokens) |k| {
++            dst[im.at + k] = feat_idx;
++            feat_idx += 1;
++        }
++    }
++    return @intCast(feat_idx);
++}
++
++test "vision rows: skip images fully before `from`, keep mid-image cuts" {
++    const Img = struct { at: u32, tokens: u32 };
++    const imgs = [_]Img{
++        .{ .at = 2, .tokens = 3 },
++        .{ .at = 7, .tokens = 2 },
++    };
++    var src: [11]i32 = undefined;
++    try std.testing.expectEqual(@as(usize, 5), fillSources(&imgs, 0, &src));
++    try std.testing.expectEqualSlices(i32, &.{ -1, -1, 0, 1, 2, -1, -1, 3, 4, -1, -1 }, &src);
++    // Mid-image cut (1 token remaining in image 0): still encodes image 0 and image 1.
++    try std.testing.expectEqual(@as(usize, 5), fillSources(&imgs, 4, &src));
++    try std.testing.expectEqual(@as(i32, 2), src[4]);
++    // Exact boundary right after image 0: skips image 0, packs image 1 starting at 0.
++    try std.testing.expectEqual(@as(usize, 2), fillSources(&imgs, 5, &src));
++    try std.testing.expectEqualSlices(i32, &.{ -1, -1, -1, -1, -1, -1, -1, 0, 1, -1, -1 }, &src);
++    // Past image 0, inside image 1: still encodes image 1.
++    try std.testing.expectEqual(@as(usize, 2), fillSources(&imgs, 8, &src));
++    try std.testing.expectEqual(@as(i32, 1), src[8]);
++    // Past all images: skips everything.
++    try std.testing.expectEqual(@as(usize, 0), fillSources(&imgs, 9, &src));
++    for (src) |v| try std.testing.expectEqual(@as(i32, -1), v);
++}
+-- 
+2.43.0
+

@@ -1,0 +1,209 @@
+From 9821c0371b603915cef64ac2a8cd332dfcc57820 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 02:38:03 +0000
+Subject: [PATCH] server: count to=self reasoning_tokens and append
+ to=user<|message|> when thinking off
+
+---
+ zig/src/server/chat_generation.zig      |  2 +-
+ zig/src/server/prompt.zig               | 23 +++++++++
+ zig/src/server/recipient_reply.zig      | 64 +++++++++++++++++++++++++
+ zig/src/server/recipient_reply_test.zig | 56 ++++++++++++++++++----
+ 4 files changed, 136 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index ba2439ba68..e2428a3d94 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -523,7 +523,7 @@ pub const Generation = struct {
+             .prompt_tokens = prompt_len,
+             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
+             .completion_tokens = g.collected.items.len,
+-            .reasoning_tokens = if (native) |n| n.reasoning_tokens else reply_text.reasoningCount(g.collected.items, think_end),
++            .reasoning_tokens = if (native) |n| n.reasoning_tokens else if (g.recipient) |*rr| try rr.reasoningCount(a, g.srv.text, g.collected.items) else reply_text.reasoningCount(g.collected.items, think_end),
+             .remote_prefix = m.stats.remote_prefix > 0,
+             .runtime = .{ .object = runtime },
+             .speculative = .{ .object = spec },
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index fa002dc934..c10c1a6228 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -53,6 +53,29 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
+     if (!thinking and generation and std.mem.eql(u8, srv.markers.close, @import("reply_text.zig").mm_markers.close)) {
+         if (srv.text.tokenId(srv.markers.close)) |close| return try std.mem.concat(cx.a, u32, &.{ ids, &.{close} });
+     }
++    // Recipient-routed templates (Muse) leave generation prompts at `<|start|>assistant`;
++    // with thinking off, open `to=user<|message|>` directly to avoid hidden `to=self` tokens.
++    if (!thinking and generation and srv.recipients and ids.len > 0) {
++        if (srv.text.tokenId("<|start|>")) |start_id| if (srv.text.tokenId("<|message|>")) |msg_id| {
++            if (std.mem.lastIndexOfScalar(u32, ids, start_id)) |at| {
++                const lead = try srv.text.decode(cx.a, ids[at + 1 ..]);
++                if (std.mem.indexOf(u8, lead, "<|message|>") == null and
++                    std.mem.indexOf(u8, lead, "<|eom|>") == null and
++                    std.mem.indexOf(u8, lead, "<|eot|>") == null and
++                    std.mem.indexOf(u8, lead, "to=") == null)
++                {
++                    const to_user = srv.text.encode(cx.a, " to=user", false) catch |e| switch (e) {
++                        error.OutOfMemory => return error.OutOfMemory,
++                        error.Template => &[_]u32{},
++                    };
++                    if (to_user.len > 0) {
++                        ids = try std.mem.concat(cx.a, u32, &.{ ids, to_user, &.{msg_id} });
++                        closed = true;
++                    }
++                }
++            }
++        };
++    }
+     if (!thinking and generation and ids.len > 0) {
+         const last = try srv.text.decode(cx.a, ids[ids.len - 1 ..]);
+         if (std.mem.eql(u8, @import("reply_text.zig").pyStrip(last), "<think>")) {
+diff --git a/zig/src/server/recipient_reply.zig b/zig/src/server/recipient_reply.zig
+index c2fdcb4f5c..8667c26d47 100644
+--- a/zig/src/server/recipient_reply.zig
++++ b/zig/src/server/recipient_reply.zig
+@@ -267,4 +267,68 @@ pub const Reading = struct {
+         }
+         return .{ .reasoning = st.reasoning.items, .answer = st.answer.items };
+     }
++
++    /// Tokens belonging to `to=self` reasoning blocks (including headers and closing `<|eom|>`/`<|eot|>`).
++    pub fn reasoningCount(r: *const Reading, a: Allocator, text: anytype, tokens: []const u32) Allocator.Error!usize {
++        if (tokens.len == 0) return 0;
++        const start_id = text.tokenId(start) orelse return 0;
++        const msg_id = text.tokenId(message) orelse return 0;
++        const eom_id = text.tokenId(ends[0]);
++        const eot_id = text.tokenId(ends[1]);
++        var count: usize = 0;
++        var in_reasoning = false;
++        var first = true;
++        if (findTag(r.lead, 0, message)) |m| {
++            var header = r.lead[0..m];
++            if (std.mem.startsWith(u8, header, start)) header = header[start.len..];
++            in_reasoning = kindOf(header) == .reasoning;
++            first = false;
++        }
++        var i: usize = 0;
++        while (i < tokens.len) {
++            const t = tokens[i];
++            if (in_reasoning) {
++                if (t == start_id) {
++                    in_reasoning = false;
++                    continue;
++                }
++                count += 1;
++                i += 1;
++                if ((eom_id != null and t == eom_id.?) or (eot_id != null and t == eot_id.?)) {
++                    in_reasoning = false;
++                }
++                continue;
++            }
++            if (first or t == start_id) {
++                const hdr_start = if (t == start_id) i + 1 else i;
++                var msg_pos: ?usize = null;
++                var j = hdr_start;
++                while (j < tokens.len) : (j += 1) {
++                    const u = tokens[j];
++                    if (u == msg_id) {
++                        msg_pos = j;
++                        break;
++                    }
++                    if (u == start_id or (eom_id != null and u == eom_id.?) or (eot_id != null and u == eot_id.?)) break;
++                }
++                if (msg_pos) |mp| {
++                    var header = try text.decode(a, tokens[hdr_start..mp]);
++                    if (first) {
++                        first = false;
++                        if (t != start_id) header = try std.mem.concat(a, u8, &.{ r.lead, header });
++                    }
++                    if (std.mem.startsWith(u8, header, start)) header = header[start.len..];
++                    if (kindOf(header) == .reasoning) {
++                        in_reasoning = true;
++                        count += (mp - i) + 1;
++                    }
++                    i = mp + 1;
++                    continue;
++                }
++                first = false;
++            }
++            i += 1;
++        }
++        return count;
++    }
+ };
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index d08480daa9..f284bd0546 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -356,16 +356,28 @@ test "recipient replies: a call to no offered tool stays as the model wrote it,
+     }
+ }
+ 
+-test "recipient replies: thinking off keeps self messages out of the reply and the template at its lowest effort" {
+-    for ([_][]const u8{ no_thinking, ",\"reasoning_effort\":\"none\"" }) |off| {
+-        const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, "}" });
+-        defer std.testing.allocator.free(body);
+-        var whole = try send(.{}, chat_reply, 4096, body);
++test "recipient replies: thinking off appends to=user<|message|> and keeps self messages out of the reply" {
++    // enable_thinking:false closes the prompt header straight into to=user<|message|>
++    {
++        const body = ask ++ no_thinking ++ "}";
++        var whole = try send(.{}, "Blue sky.<|eot|>", 4096, body);
++        defer whole.deinit();
++        var streamed = try send(.{}, "Blue sky.<|eot|>", 1, ask ++ no_thinking ++ ",\"stream\":true}");
++        defer streamed.deinit();
++        for ([_]*const Shown{ &whole, &streamed }) |s| {
++            try std.testing.expectEqualStrings("Blue sky.", s.content.items);
++            try std.testing.expectEqualStrings("", s.reasoning.items);
++            try std.testing.expectEqualStrings("low", s.effort[0..s.effort_len]);
++        }
++    }
++    // reasoning_effort:none also sets thinking=false, closing the prompt straight into to=user<|message|>
++    {
++        const off = ",\"reasoning_effort\":\"none\"";
++        const body = ask ++ off ++ "}";
++        var whole = try send(.{}, "Blue sky.<|eot|>", 4096, body);
+         defer whole.deinit();
+-        const streamed_body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, off, ",\"stream\":true}" });
+-        defer std.testing.allocator.free(streamed_body);
+         for ([_]usize{ 1, 7 }) |stride| {
+-            var streamed = try send(.{}, chat_reply, stride, streamed_body);
++            var streamed = try send(.{}, "Blue sky.<|eot|>", stride, ask ++ off ++ ",\"stream\":true}");
+             defer streamed.deinit();
+             for ([_]*const Shown{ &whole, &streamed }) |s| {
+                 try std.testing.expectEqualStrings("Blue sky.", s.content.items);
+@@ -429,3 +441,31 @@ test "recipient replies: a reply with no markup streams as it comes; one that ma
+     for ([_][]const u8{ " t", " to", " to=se", " <" }) |p| try std.testing.expectEqualStrings("", (try h.split(a, p, .streaming)).answer);
+     try std.testing.expectEqualStrings("hi", (try h.split(a, " to=user<|message|>hi", .streaming)).answer);
+ }
++
++test "recipient replies: reasoningCount counts tokens inside to=self blocks" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var mt: Text = .{};
++    const t = mt.text();
++
++    const r_closed: recipient_reply.Reading = .{ .lead = "assistant" };
++    const full_toks = try mt.tokens(a, chat_reply);
++    const self_toks = try mt.tokens(a, " to=self<|message|>The sky question is simple.<|eom|>");
++    try std.testing.expectEqual(self_toks.len, try r_closed.reasoningCount(a, t, full_toks));
++
++    const r_open: recipient_reply.Reading = .{ .lead = "assistant to=self<|message|>" };
++    const open_reply = "The sky question is simple.<|eom|><|start|>assistant to=user<|message|>Blue sky.<|eot|>";
++    const open_self = try mt.tokens(a, "The sky question is simple.<|eom|>");
++    try std.testing.expectEqual(open_self.len, try r_open.reasoningCount(a, t, try mt.tokens(a, open_reply)));
++
++    const cut_toks = try mt.tokens(a, "Still thinking");
++    try std.testing.expectEqual(cut_toks.len, try r_open.reasoningCount(a, t, cut_toks));
++
++    const r_user: recipient_reply.Reading = .{ .lead = "assistant to=user<|message|>" };
++    try std.testing.expectEqual(@as(usize, 0), try r_user.reasoningCount(a, t, try mt.tokens(a, "Blue sky.<|eot|>")));
++
++    const unclosed = try mt.tokens(a, " to=self<|message|>abc<|start|>assistant to=user<|message|>ok<|eot|>");
++    const unclosed_self = try mt.tokens(a, " to=self<|message|>abc");
++    try std.testing.expectEqual(unclosed_self.len, try r_closed.reasoningCount(a, t, unclosed));
++}
+-- 
+2.43.0
+
