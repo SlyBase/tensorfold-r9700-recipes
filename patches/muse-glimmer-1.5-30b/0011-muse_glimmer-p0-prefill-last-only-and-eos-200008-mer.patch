@@ -1,0 +1,106 @@
+From 1a1a10d5479ee0f9b6eb098bbdacb1b88525e0b8 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 00:28:03 +0000
+Subject: [PATCH] muse_glimmer:p0-prefill-last-only-and-eos-200008-merge
+
+---
+ zig/src/families/muse_glimmer/config.zig      | 29 +++++++++++--------
+ zig/src/families/muse_glimmer/config_test.zig |  7 +++++
+ zig/src/families/muse_glimmer/native.zig      |  3 +-
+ 3 files changed, 25 insertions(+), 14 deletions(-)
+
+diff --git a/zig/src/families/muse_glimmer/config.zig b/zig/src/families/muse_glimmer/config.zig
+index 775ecd9d7f..2a688eb3c5 100644
+--- a/zig/src/families/muse_glimmer/config.zig
++++ b/zig/src/families/muse_glimmer/config.zig
+@@ -23,7 +23,7 @@ pub const Config = struct {
+     qk_scale: f64,
+     out_mult: f64,
+     softcap: f64,
+-    eos: [4]u32 = @splat(0),
++    eos: [8]u32 = @splat(0),
+     eos_len: usize = 0,
+ 
+     pub fn isEos(c: Config, t: u32) bool {
+@@ -110,12 +110,14 @@ pub const Config = struct {
+         } else {
+             for (0..layers) |i| c.theta[i] = default_theta;
+         }
+-        if (o.get("eos_token_id")) |ev| appendEos(&c, ev);
++        if (top.get("eos_token_id")) |ev| appendEos(&c, ev);
++        if (c.eos_len == 0) {
++            if (o.get("eos_token_id")) |ev| appendEos(&c, ev);
++        }
+         if (generation_json) |gj| {
+             const gp = try std.json.parseFromSlice(std.json.Value, gpa, gj, .{});
+             defer gp.deinit();
+             if (gp.value == .object) if (gp.value.object.get("eos_token_id")) |ev| {
+-                c.eos_len = 0;
+                 appendEos(&c, ev);
+             };
+         }
+@@ -123,17 +125,20 @@ pub const Config = struct {
+     }
+ };
+ 
++fn addEosId(c: *Config, n: i64) void {
++    if (n < 0) return;
++    const id = std.math.cast(u32, n) orelse return;
++    if (id >= c.vocab or c.isEos(id) or c.eos_len >= c.eos.len) return;
++    c.eos[c.eos_len] = id;
++    c.eos_len += 1;
++}
++
+ fn appendEos(c: *Config, v: std.json.Value) void {
+     switch (v) {
+-        .integer => |n| if (n >= 0 and c.eos_len < c.eos.len) {
+-            c.eos[c.eos_len] = @intCast(n);
+-            c.eos_len += 1;
+-        },
+-        .array => |arr| for (arr.items) |it| {
+-            if (it == .integer and it.integer >= 0 and c.eos_len < c.eos.len) {
+-                c.eos[c.eos_len] = @intCast(it.integer);
+-                c.eos_len += 1;
+-            }
++        .integer => |n| addEosId(c, n),
++        .array => |arr| for (arr.items) |it| switch (it) {
++            .integer => |n| addEosId(c, n),
++            else => {},
+         },
+         else => {},
+     }
+diff --git a/zig/src/families/muse_glimmer/config_test.zig b/zig/src/families/muse_glimmer/config_test.zig
+index a9fcc546ef..ac27bccb52 100644
+--- a/zig/src/families/muse_glimmer/config_test.zig
++++ b/zig/src/families/muse_glimmer/config_test.zig
+@@ -15,6 +15,13 @@ test "parses real Muse-Glimmer-1.5-30B EXL3 config" {
+     try std.testing.expectEqual(@as(usize, 0), c.windowPast(3));
+     try std.testing.expectApproxEqAbs(@as(f32, 0.3420629), c.smScale(), 1e-5);
+     try std.testing.expect(c.isEos(200001) and c.isEos(200002) and !c.isEos(42));
++    try std.testing.expectEqual(@as(usize, 2), c.eos_len);
++    const c_eot = try cfg.Config.parse(std.testing.allocator, j, "{\"eos_token_id\":[200001,200008]}");
++    try std.testing.expect(c_eot.isEos(200001) and c_eot.isEos(200008) and !c_eot.isEos(42));
++    try std.testing.expectEqual(@as(usize, 2), c_eot.eos_len);
++    const c_merge = try cfg.Config.parse(std.testing.allocator, j, "{\"eos_token_id\":[200008]}");
++    try std.testing.expect(c_merge.isEos(200001) and c_merge.isEos(200008));
++    try std.testing.expectEqual(@as(usize, 2), c_merge.eos_len);
+ }
+ 
+ test "refuses non-exl3 or unsupported codebook" {
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index f6b3d99dd1..83c1095a01 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -151,8 +151,7 @@ const Engine = struct {
+         var i: usize = 0;
+         while (i < prompt.len) {
+             const end = @min(i + max_chunk, prompt.len);
+-            const last = (end == prompt.len);
+-            e.last_tok = try e.runIds(prompt[i..end], i, true, last);
++            e.last_tok = try e.runIds(prompt[i..end], i, true, true);
+             i = end;
+         }
+         e.active_pos = prompt.len;
+-- 
+2.43.0
+

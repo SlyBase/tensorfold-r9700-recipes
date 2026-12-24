@@ -1,0 +1,33 @@
+From 9c450917ea157c4ebf8dc9f19054ce77372ee5e7 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 06:17:48 +0000
+Subject: [PATCH] muse_glimmer:set-ctx-fail-in-target-graph-test
+
+---
+ zig/src/families/muse_glimmer/target_graph.zig | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/target_graph.zig b/zig/src/families/muse_glimmer/target_graph.zig
+index 1502585496..3eabf66b19 100644
+--- a/zig/src/families/muse_glimmer/target_graph.zig
++++ b/zig/src/families/muse_glimmer/target_graph.zig
+@@ -278,7 +278,7 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
+         }
+     };
+     var calls: usize = 0;
+-    const ctx: Ctx = .{ .calls = &calls };
++    var ctx: Ctx = .{ .calls = &calls };
+     _ = try tg.submit(u32, .{ .phase = .verify, .rows = 8 }, s, ctx, Ctx.body);
+     try std.testing.expectEqual(@as(usize, 1), Mock.exec_n);
+     try std.testing.expectEqual(@as(usize, 1), Mock.launches);
+@@ -305,6 +305,7 @@ test "TargetGraph captures, updates, re-instantiates on topology change, and rem
+     try std.testing.expectEqual(@as(usize, 1), calls);
+     // Body error restores mark and propagates.
+     Mock.end_fail = false;
++    ctx.fail = true;
+     calls = 0;
+     try std.testing.expectError(error.BodyFail, tg.submit(u32, .{ .phase = .verify, .rows = 4 }, s, ctx, Ctx.body));
+     try std.testing.expectEqual(@as(usize, 0), calls);
+-- 
+2.43.0
+

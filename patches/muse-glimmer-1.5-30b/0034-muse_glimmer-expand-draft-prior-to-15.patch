@@ -1,0 +1,25 @@
+From 21832460749490ba1c99d84cc2a73f5d67bada87 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 09:31:26 +0000
+Subject: [PATCH] muse_glimmer:expand-draft-prior-to-15
+
+---
+ zig/src/families/muse_glimmer/native.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index e53dd2c337..3e2dc33fad 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -39,7 +39,7 @@ pub const tp_refusal = "--tp: Muse-Glimmer text-only MVP runs on one HIP GPU; se
+ const max_chunk: usize = 2048;
+ const verify_tile_rows: usize = 16;
+ const default_taps = [_]u32{ 1, 13, 25, 37, 49 };
+-const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55 };
++const draft_prior = [_]f64{ 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.41, 0.37, 0.33, 0.30, 0.27, 0.24 };
+ 
+ pub fn refusal(o: api.Open) ?[]const u8 {
+     return if (o.tp != 1) tp_refusal else null;
+-- 
+2.43.0
+

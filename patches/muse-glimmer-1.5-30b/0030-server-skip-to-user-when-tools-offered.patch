@@ -1,0 +1,91 @@
+From a5cbe3ad8a48c6e288763515d92f5292ccfc7119 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 09:29:10 +0000
+Subject: [PATCH] server:skip-to-user-when-tools-offered
+
+---
+ zig/src/server/prompt.zig               | 10 ++++--
+ zig/src/server/recipient_reply_test.zig | 46 +++++++++++++++++++++++++
+ 2 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index c10c1a6228..20cad4c42a 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -54,8 +54,14 @@ pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value
+         if (srv.text.tokenId(srv.markers.close)) |close| return try std.mem.concat(cx.a, u32, &.{ ids, &.{close} });
+     }
+     // Recipient-routed templates (Muse) leave generation prompts at `<|start|>assistant`;
+-    // with thinking off, open `to=user<|message|>` directly to avoid hidden `to=self` tokens.
+-    if (!thinking and generation and srv.recipients and ids.len > 0) {
++    // with thinking off and no offered tools (or tool_choice=none), open `to=user<|message|>`
++    // directly to avoid hidden `to=self` tokens.
++    const tool_choice_none = if (cx.template_fields.get("tool_choice")) |tc|
++        tc == .string and std.mem.eql(u8, tc.string, "none")
++    else
++        false;
++    const tools_offered = tools.len > 0 and !tool_choice_none;
++    if (!thinking and generation and srv.recipients and !tools_offered and ids.len > 0) {
+         if (srv.text.tokenId("<|start|>")) |start_id| if (srv.text.tokenId("<|message|>")) |msg_id| {
+             if (std.mem.lastIndexOfScalar(u32, ids, start_id)) |at| {
+                 const lead = try srv.text.decode(cx.a, ids[at + 1 ..]);
+diff --git a/zig/src/server/recipient_reply_test.zig b/zig/src/server/recipient_reply_test.zig
+index f284bd0546..c6c64abc7f 100644
+--- a/zig/src/server/recipient_reply_test.zig
++++ b/zig/src/server/recipient_reply_test.zig
+@@ -396,6 +396,52 @@ test "recipient replies: thinking off appends to=user<|message|> and keeps self
+     try std.testing.expectEqualStrings("xhigh", high.effort[0..high.effort_len]);
+ }
+ 
++test "recipient replies: thinking off with tools omits to=user<|message|> so ATEM tool calls parse" {
++    const tool_reply = " to=get_weather<|message|>" ++ atem("Paris", "3") ++ "<|eot|>";
++    const choices = [_][]const u8{ "", ",\"tool_choice\":\"required\"", ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}" };
++    for (choices) |tc| {
++        const body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, "}" });
++        defer std.testing.allocator.free(body);
++        var whole = try send(.{}, tool_reply, 4096, body);
++        defer whole.deinit();
++        try std.testing.expectEqual(@as(u16, 200), whole.status);
++        try std.testing.expectEqual(@as(usize, 1), whole.calls);
++        try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", whole.arguments.items);
++        try std.testing.expectEqualStrings("", whole.content.items);
++        try std.testing.expectEqualStrings("", whole.reasoning.items);
++        const streamed_body = try std.mem.concat(std.testing.allocator, u8, &.{ ask, no_thinking, weather, tc, ",\"stream\":true}" });
++        defer std.testing.allocator.free(streamed_body);
++        var streamed = try send(.{}, tool_reply, 7, streamed_body);
++        defer streamed.deinit();
++        try std.testing.expectEqual(@as(usize, 1), streamed.calls);
++        try std.testing.expectEqualStrings("{\"city\":\"Paris\",\"days\":3}", streamed.arguments.items);
++    }
++    {
++        var text: Text = .{};
++        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++        defer arena.deinit();
++        const a = arena.allocator();
++        var backend: Script = .{ .reply = try text.tokens(a, "ok<|eot|>"), .stride = 64, .eos = Text.eosIds(&text)[0] };
++        var srv = try server.Server.init(std.testing.allocator, std.testing.io, backend.engine(), text.text(), .{
++            .served_name = "test-model",
++            .model_ids = &.{"test-model"},
++            .enable_thinking = true,
++            .use_drafts = false,
++        }, null);
++        defer srv.deinit();
++        const messages = (try json.parse(a, "[{\"role\":\"user\",\"content\":\"x\"}]")).ok;
++        const tools = (try json.parse(a, weather[",\"tools\":".len..])).ok.array;
++        var cx_tools: @import("errors.zig").Cx = .{ .a = a };
++        const ids_tools = try @import("prompt.zig").renderIds(srv, &cx_tools, messages, tools, false, null, true);
++        const dec_tools = try text.text().decode(a, ids_tools);
++        try std.testing.expect(!std.mem.endsWith(u8, dec_tools, " to=user<|message|>"));
++        var cx_none: @import("errors.zig").Cx = .{ .a = a, .template_fields = (try json.parse(a, "{\"tool_choice\":\"none\"}")).ok };
++        const ids_none = try @import("prompt.zig").renderIds(srv, &cx_none, messages, tools, false, null, true);
++        const dec_none = try text.text().decode(a, ids_none);
++        try std.testing.expect(std.mem.endsWith(u8, dec_none, " to=user<|message|>"));
++    }
++}
++
+ test "recipient replies: a streamed read goes on from the last call and equals a fresh read at every length" {
+     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+     defer arena.deinit();
+-- 
+2.43.0
+

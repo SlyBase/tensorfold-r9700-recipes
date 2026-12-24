@@ -24,6 +24,28 @@ revision), the serve flags, and the measured throughput and quality gates agains
   QuantMark `fast_core` (70 public rows, 72,743 tokens), `domains-v1` (25,361 assistant tokens, `exact_top128`, Policy ON), and WikiText-2 (8 x 2048, Policy ON).
   Policy ON = `exl3_int8=on,hc_i8=on,head_screen=on`.
 
+
+## Building from upstream + patch series
+
+`patches/` holds the SlyBase patch series per model (git format-patch against the upstream base in
+`versions.toml`). `tools/upstream-setup.sh` clones upstream TensorFold, applies the series and builds it
+(one command per model):
+
+```bash
+# Muse-Glimmer-1.5-30B (EXL3 mul24 family + HIP kernels + DFlash2)
+bash tools/upstream-setup.sh muse-glimmer-1.5-30b
+
+# Qwen4-35B-A3B (EXL3 mul24 kernels)
+bash tools/upstream-setup.sh qwen4-35b-a3b
+
+# verify only that the series still applies to upstream main
+bash tools/upstream-setup.sh muse-glimmer-1.5-30b /tmp/tf-muse --ref origin/main --check
+```
+
+- `versions.toml` pins the last verified upstream base and the corresponding SlyBase branch head.
+- `.github/workflows/upstream-freshness.yml` runs the `--check` daily against upstream `main` and opens an
+  issue when upstream moved and the series needs a rebase.
+
 ## Licence
 
 Scripts and docs: MIT. Engine fork and patches follow TensorFold's licence (Apache-2.0). Model weights carry their own licences (`Qwen4-35B-A3B-EXL3-4bpw-v2` and `v1`: Apache-2.0).

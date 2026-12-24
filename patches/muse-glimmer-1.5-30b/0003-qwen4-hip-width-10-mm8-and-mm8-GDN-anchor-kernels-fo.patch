@@ -1,0 +1,37 @@
+From 03f754de79e3ee2b31fb1a7653aec5da8ffcbdc5 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <x@x>
+Date: Sun, 13 Dec 2026 14:37:16 +0000
+Subject: [PATCH] qwen4 hip: width-10 mm8 and mm8 GDN-anchor kernels for Wave 4
+
+---
+ zig/kernels/hip/exl3/mm16.hpp           | 1 +
+ zig/kernels/hip/exl3/mm8_gdn_anchor.hpp | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/zig/kernels/hip/exl3/mm16.hpp b/zig/kernels/hip/exl3/mm16.hpp
+index f462e297ba..e7b63c0a5a 100644
+--- a/zig/kernels/hip/exl3/mm16.hpp
++++ b/zig/kernels/hip/exl3/mm16.hpp
+@@ -252,6 +252,7 @@ __device__ __forceinline__ void mm16_body(const Exl3MmArgs& a, int gnb) {
+         tf_exl3_mm8_list_k##K2_##_w##WN_(const tf_exl3::Exl3MmArgs a, const int* __restrict__ list) {                  \
+         if (const int blk = list[blockIdx.x]; blk >= 0) tf_exl3::mm16_body<K2_, false, WN_, 1, 8>(a, blk);             \
+     }
++TF_EXL3_MM8(10, 4)
+ TF_EXL3_MM8(12, 4)
+ TF_EXL3_MM8(16, 4)
+ #undef TF_EXL3_MM8
+diff --git a/zig/kernels/hip/exl3/mm8_gdn_anchor.hpp b/zig/kernels/hip/exl3/mm8_gdn_anchor.hpp
+index 9e6f97e62d..0f20b2b239 100644
+--- a/zig/kernels/hip/exl3/mm8_gdn_anchor.hpp
++++ b/zig/kernels/hip/exl3/mm8_gdn_anchor.hpp
+@@ -146,6 +146,7 @@ __device__ __forceinline__ void mm_rot_gdn_anchor_body(const Exl3Mm8GdnAnchorArg
+ }  // namespace tf_exl3
+ 
+ #define TF_EXL3_MM_GDN_ANCHOR(K2_)     extern "C" __global__ void __launch_bounds__(256, 3)         tf_exl3_mm8_rot_gdn_anchor_k##K2_##_w4(const tf_exl3::Exl3Mm8GdnAnchorArgs a) {         tf_exl3::mm_rot_gdn_anchor_body<K2_, 8>(a);     }     extern "C" __global__ void __launch_bounds__(256, 3)         tf_exl3_mm16_rot_gdn_anchor_k##K2_##_w4(const tf_exl3::Exl3Mm8GdnAnchorArgs a) {         tf_exl3::mm_rot_gdn_anchor_body<K2_, 16>(a);     }
++TF_EXL3_MM_GDN_ANCHOR(10)
+ TF_EXL3_MM_GDN_ANCHOR(12)
+ TF_EXL3_MM_GDN_ANCHOR(16)
+ #undef TF_EXL3_MM_GDN_ANCHOR
+-- 
+2.43.0
+

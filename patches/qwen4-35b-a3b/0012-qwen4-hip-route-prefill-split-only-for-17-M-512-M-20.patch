@@ -1,0 +1,28 @@
+From be1221d2fe5003fa9ca0937e879feedeafb314a3 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:34:29 +0000
+Subject: [PATCH] qwen4 hip: route prefill split only for 17<=M<=512 (M=2048
+ split 157us vs old 81us)
+
+---
+ zig/src/hip/moe_exl3_route.zig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/hip/moe_exl3_route.zig b/zig/src/hip/moe_exl3_route.zig
+index a60d91e733..b4bec34bb1 100644
+--- a/zig/src/hip/moe_exl3_route.zig
++++ b/zig/src/hip/moe_exl3_route.zig
+@@ -19,8 +19,8 @@ pub fn routeAndSelect(o: Ops, r: Routed, x: Tensor, rows: usize, d: usize, pick:
+     const experts = r.count();
+     const slots = r.top_k + 1;
+     if (canRouterSelect(o, x, experts, d, r.top_k)) {
+-        if (rows > 16 and r.bf16_exact and d % 128 == 0) {
+-            // prefill split (logits GEMM + select), bit-exact with the 1-term bf16 kernel.
++        if (rows > 16 and rows <= 512 and r.bf16_exact and d % 128 == 0) {
++            // prefill split (logits GEMM + select), bit-exact with the 1-term bf16 kernel. Measured faster only for M <= 512 (M=2048: 157 us vs 81 us).
+             const logits = try o.arena.of(f32, rows * (experts + 1));
+             try w4a8_rot.routerSelectSplit(o.l, .{
+                 .x = x.ptr,
+-- 
+2.43.0
+

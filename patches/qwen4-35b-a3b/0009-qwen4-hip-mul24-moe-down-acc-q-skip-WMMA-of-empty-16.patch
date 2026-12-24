@@ -1,0 +1,41 @@
+From c73419925f464498e669f541b18406faaca09411 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:22:40 +0000
+Subject: [PATCH] qwen4 hip: mul24 moe down (acc + q) skip WMMA of empty 16-row
+ blocks for partial items (bit-exact)
+
+---
+ zig/kernels/hip/exl3/exl3_mul24_moe_dn.hpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_moe_dn.hpp b/zig/kernels/hip/exl3/exl3_mul24_moe_dn.hpp
+index c30b682cf2..9bb61b011e 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_moe_dn.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_moe_dn.hpp
+@@ -77,7 +77,10 @@ __device__ __forceinline__ void m24_moe_dn_acc_i8_body(const Exl3W4A8MoeDownAccA
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) acc[i][j] = i32x8{};
+ 
+-    m24_moe_256x256_bk64<K2, false>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
++    // partial items (cnt < 256, the common case at small prefill) skip the WMMAs of empty 16-row blocks
++    // (rows >= cnt are never read by the epilogue, so results stay bit-exact).
++    if (cnt < kW8MoeBM) m24_moe_256x256_bk64<K2, true>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
++    else m24_moe_256x256_bk64<K2, false>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
+     lds_barrier();
+ 
+     if (tid < 256) {
+@@ -182,7 +185,10 @@ __device__ __forceinline__ void m24_moe_dn_i8_q_body(const Exl3W4A8MoeDownArgs&
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) acc[i][j] = i32x8{};
+ 
+-    m24_moe_256x256_bk64<K2, false>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
++    // partial items (cnt < 256, the common case at small prefill) skip the WMMAs of empty 16-row blocks
++    // (rows >= cnt are never read by the epilogue, so results stay bit-exact).
++    if (cnt < kW8MoeBM) m24_moe_256x256_bk64<K2, true>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
++    else m24_moe_256x256_bk64<K2, false>(sm.k, a.xd_q, t_nb0, t_nb1, a.stride_k, first, cnt, a.K, acc, tid, wave, lane);
+     lds_barrier();
+ 
+     if (tid < 256) {
+-- 
+2.43.0
+

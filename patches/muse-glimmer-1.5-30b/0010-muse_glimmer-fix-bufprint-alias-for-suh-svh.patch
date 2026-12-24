@@ -1,0 +1,26 @@
+From f347aa398897ba13eafddd8ef6e2a7cce76999d3 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 00:23:28 +0000
+Subject: [PATCH] muse_glimmer:fix-bufprint-alias-for-suh-svh
+
+---
+ zig/src/families/muse_glimmer/load.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/load.zig b/zig/src/families/muse_glimmer/load.zig
+index 7abb5938d9..7a819a849c 100644
+--- a/zig/src/families/muse_glimmer/load.zig
++++ b/zig/src/families/muse_glimmer/load.zig
+@@ -128,8 +128,8 @@ fn loadExl3(a: Allocator, up: *hip.Upload, ck: *Checkpoint, stem: []const u8, ex
+     if (k != expect_k or n < min_n) return error.UnexpectedExl3Tensor;
+     if (!hip.launches.exl3.fits(1, k, n)) return error.UnexpectedExl3Tensor;
+     const suh_name = try std.fmt.bufPrint(&buf, "{s}.suh", .{stem});
+-    const svh_name = try std.fmt.bufPrint(&buf, "{s}.svh", .{stem});
+     const suh = try ck.get(suh_name);
++    const svh_name = try std.fmt.bufPrint(&buf, "{s}.svh", .{stem});
+     const svh = try ck.get(svh_name);
+     if (suh.dtype != .f16 or suh.numel() != k or svh.dtype != .f16 or svh.numel() != n) return error.UnexpectedExl3Tensor;
+ 
+-- 
+2.43.0
+

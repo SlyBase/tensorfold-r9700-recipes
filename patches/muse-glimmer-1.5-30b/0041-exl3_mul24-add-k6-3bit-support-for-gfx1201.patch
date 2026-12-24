@@ -1,0 +1,1174 @@
+From aa1c7e0d9f12b3e53dd511f8c951c526c7eb0297 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 10:08:35 +0000
+Subject: [PATCH] exl3_mul24:add-k6-3bit-support-for-gfx1201
+
+---
+ zig/kernels/hip/exl3/exl3_mul24.hip          | 143 ++++++++++++++-
+ zig/kernels/hip/exl3/exl3_mul24_dec_core.hpp | 182 ++++++++++++++++++-
+ zig/kernels/hip/exl3/exl3_mul24_group.hpp    |   6 +-
+ zig/kernels/hip/exl3/exl3_mul24_moe_gu.hpp   |  24 ++-
+ zig/kernels/hip/exl3/exl3_mul24_pr.hpp       | 112 +++++++++++-
+ zig/src/core/contract/hip_records_exl3.zig   |  30 +++
+ zig/src/core/quant/exl3.zig                  |   6 +-
+ zig/src/families/muse_glimmer/load.zig       |   2 +-
+ zig/src/hip/launches/exl3_mul24.zig          | 122 +++++++------
+ zig/src/hip/ops/exl3_mul24_pf.zig            |   4 +-
+ 10 files changed, 547 insertions(+), 84 deletions(-)
+
+diff --git a/zig/kernels/hip/exl3/exl3_mul24.hip b/zig/kernels/hip/exl3/exl3_mul24.hip
+index 21bd66c486..bfa120d7a1 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24.hip
++++ b/zig/kernels/hip/exl3/exl3_mul24.hip
+@@ -44,6 +44,31 @@ __device__ __forceinline__ i32x2 decode_mul24_i8_k8_words(uint32_t w0, uint32_t
+     return i32x2{q0, q1};
+ }
+ 
++// Register-only K=3 (K2=6) decode from single loaded word c = (lane < 24) ? tw[lane] : 0u (0 LDS, 0 barrier).
++__device__ __forceinline__ i32x2 decode_mul24_i8_k6_words(uint32_t c, int lane) {
++    const int w0 = (lane == 0) ? 23 : ((3 * lane - 2) >> 2);
++    const int w1 = (w0 == 23) ? 0 : (w0 + 1);
++    const int w2 = (w1 == 23) ? 0 : (w1 + 1);
++    const uint32_t u0 = __shfl(c, w0, 32);
++    const uint32_t u1 = __shfl(c, w1, 32);
++    const uint32_t u2 = __shfl(c, w2, 32);
++    const uint32_t sh = static_cast<uint32_t>((13 + 8 * (lane & 3)) & 31);
++    const uint32_t v_hi  = __builtin_amdgcn_alignbit(u0, u1, sh);
++    const uint32_t v_lo  = __builtin_amdgcn_alignbit(u1, u2, sh);
++    const uint32_t v_mid = __builtin_amdgcn_alignbit(v_hi, v_lo, 27u);
++    const int q0 = static_cast<int>(pack4_mul24_i8(
++        v_hi >> 16,
++        __builtin_amdgcn_ubfe(v_hi, 13, 16),
++        __builtin_amdgcn_ubfe(v_hi, 10, 16),
++        __builtin_amdgcn_ubfe(v_hi,  7, 16)));
++    const int q1 = static_cast<int>(pack4_mul24_i8(
++        __builtin_amdgcn_ubfe(v_hi,  4, 16),
++        __builtin_amdgcn_ubfe(v_hi,  1, 16),
++        __builtin_amdgcn_ubfe(v_mid, 3, 16),
++        v_mid & 0xFFFFu));
++    return i32x2{q0, q1};
++}
++
+ // Register-only K=6 (K2=12) decode from lo=tw[lane], hi=tw[32+(lane&15)] via unconditional shfl (0 LDS, 0 barrier).
+ __device__ __forceinline__ i32x2 decode_mul24_i8_k12_words(uint32_t lo, uint32_t hi, int lane) {
+     const int m = lane >> 1;
+@@ -74,13 +99,36 @@ __device__ __forceinline__ i32x2 decode_mul24_i8_k12_words(uint32_t lo, uint32_t
+     return i32x2{q0, q1};
+ }
+ 
+-// Decode a 16x16 EXL3-INT8 tile at `tw` (K2 in {8, 12}) directly into lane's signed i8 WMMA B-frag.
++// Decode a 16x16 EXL3-INT8 tile at `tw` (K2 in {6, 8, 12}) directly into lane's signed i8 WMMA B-frag.
+ template <int K2>
+ __device__ __forceinline__ i32x2 decode_mul24_i8(const uint32_t* tw, int lane) {
++    if constexpr (K2 == 6) {
++        const int w0 = (lane == 0) ? 23 : ((3 * lane - 2) >> 2);
++        const int w1 = (w0 == 23) ? 0 : (w0 + 1);
++        const int w2 = (w1 == 23) ? 0 : (w1 + 1);
++        const uint32_t sh = static_cast<uint32_t>((13 + 8 * (lane & 3)) & 31);
++        const uint32_t u0 = tw[w0];
++        const uint32_t u1 = tw[w1];
++        const uint32_t u2 = tw[w2];
++        const uint32_t v_hi  = __builtin_amdgcn_alignbit(u0, u1, sh);
++        const uint32_t v_lo  = __builtin_amdgcn_alignbit(u1, u2, sh);
++        const uint32_t v_mid = __builtin_amdgcn_alignbit(v_hi, v_lo, 27u);
++        const int q0 = static_cast<int>(pack4_mul24_i8(
++            v_hi >> 16,
++            __builtin_amdgcn_ubfe(v_hi, 13, 16),
++            __builtin_amdgcn_ubfe(v_hi, 10, 16),
++            __builtin_amdgcn_ubfe(v_hi,  7, 16)));
++        const int q1 = static_cast<int>(pack4_mul24_i8(
++            __builtin_amdgcn_ubfe(v_hi,  4, 16),
++            __builtin_amdgcn_ubfe(v_hi,  1, 16),
++            __builtin_amdgcn_ubfe(v_mid, 3, 16),
++            v_mid & 0xFFFFu));
++        return i32x2{q0, q1};
++    } else
+     if constexpr (K2 == 8) {
+         return decode_mul24_i8_k8_words(tw[(lane - 1) & 31], tw[lane]);
+     } else {
+-        static_assert(K2 == 12, "EXL3-INT8 supports K2=8 (4bpw) and K2=12 (6bpw)");
++        static_assert(K2 == 12, "EXL3-INT8 supports K2=6 (3bpw), K2=8 (4bpw) and K2=12 (6bpw)");
+         const int m = lane >> 1;
+         const int odd = lane & 1;
+         const int i0 = odd ? (3 * m + 1) : (lane == 0 ? 47 : (3 * m - 1));
+@@ -211,42 +259,63 @@ namespace {
+ }  // namespace
+ 
+ // Extern C kernel entry points (25 gfx1201 kernels, 0 spills, 0 scratch).
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k6(const Exl3M24DenseF16Args a) {
++    m24_dense_f16_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k8(const Exl3M24DenseF16Args a) {
+     m24_dense_f16_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_f16_k12(const Exl3M24DenseF16Args a) {
+     m24_dense_f16_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k6(const Exl3M24MoeGuF16Args a) {
++    m24_moe_gu_f16_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k8(const Exl3M24MoeGuF16Args a) {
+     m24_moe_gu_f16_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_gu_f16_k12(const Exl3M24MoeGuF16Args a) {
+     m24_moe_gu_f16_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k6(const Exl3M24MoeDnF16Args a) {
++    m24_moe_dn_f16_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k8(const Exl3M24MoeDnF16Args a) {
+     m24_moe_dn_f16_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_f16_k12(const Exl3M24MoeDnF16Args a) {
+     m24_moe_dn_f16_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k6(const Exl3W4A8DenseArgs a) {
++    m24_dense_i8_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k8(const Exl3W4A8DenseArgs a) {
+     m24_dense_i8_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dense_i8_k12(const Exl3W4A8DenseArgs a) {
+     m24_dense_i8_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k6(const Exl3W4A8MoeGateUpArgs a) {
++    m24_moe_gu_i8_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k8(const Exl3W4A8MoeGateUpArgs a) {
+     m24_moe_gu_i8_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(512) tf_exl3_m24_moe_gu_i8_k12(const Exl3W4A8MoeGateUpArgs a) {
+     m24_moe_gu_i8_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k6(const Exl3W4A8MoeDownArgs a) {
++    m24_moe_dn_i8_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k8(const Exl3W4A8MoeDownArgs a) {
+     m24_moe_dn_i8_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dn_i8_k12(const Exl3W4A8MoeDownArgs a) {
+     m24_moe_dn_i8_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k6(const Exl3M24MmArgs a) {
++    m24_mm16_f16_body<6>(a, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k8(const Exl3M24MmArgs a) {
+     m24_mm16_f16_body<8>(a, blockIdx.x);
+ }
+@@ -256,6 +325,10 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_k12(const
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_group(const Exl3M24GroupArgs a) {
+     m24_mm16_f16_group_body(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k6(const Exl3M24MmArgs a, const int* list) {
++    const int nb = list[blockIdx.x];
++    if (nb >= 0) m24_mm16_f16_body<6>(a, nb);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k8(const Exl3M24MmArgs a, const int* list) {
+     const int nb = list[blockIdx.x];
+     if (nb >= 0) m24_mm16_f16_body<8>(a, nb);
+@@ -264,18 +337,27 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_list_k12(cons
+     const int nb = list[blockIdx.x];
+     if (nb >= 0) m24_mm16_f16_body<12>(a, nb);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k6(const Exl3M24MmArgs a) {
++    m24_dec_i8_body<6>(a, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k8(const Exl3M24MmArgs a) {
+     m24_dec_i8_body<8>(a, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_k12(const Exl3M24MmArgs a) {
+     m24_dec_i8_body<12>(a, blockIdx.x);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k6(const Exl3M24GroupArgs a) {
++    m24_dec_i8_group_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k8(const Exl3M24GroupArgs a) {
+     m24_dec_i8_group_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_k12(const Exl3M24GroupArgs a) {
+     m24_dec_i8_group_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_k6(const Exl3M24GnormArgs a) {
++    m24_dec_i8_gnorm_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_k8(const Exl3M24GnormArgs a) {
+     m24_dec_i8_gnorm_body<8>(a);
+ }
+@@ -321,9 +403,15 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_moe_dec_gudn_i8_mi
+     (void)a; __builtin_trap();
+ #endif
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k6(const tf_exl3::Exl3MmGdnArgs a) {
++    m24_dec_i8_gdn_body<6, false>(a, blockIdx.x, blockIdx.y);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k8(const tf_exl3::Exl3MmGdnArgs a) {
+     m24_dec_i8_gdn_body<8, false>(a, blockIdx.x, blockIdx.y);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k6_f16(const tf_exl3::Exl3MmGdnArgs a) {
++    m24_dec_i8_gdn_body<6, true>(a, blockIdx.x, blockIdx.y);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k8_f16(const tf_exl3::Exl3MmGdnArgs a) {
+     m24_dec_i8_gdn_body<8, true>(a, blockIdx.x, blockIdx.y);
+ }
+@@ -342,12 +430,18 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gdn_k12_f16
+ #define TF_M24_WIDE_LB256 __launch_bounds__(256)
+ #endif
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k6(const Exl3W4A8PrepackGroupArgs a) {
++    m24_prepack_nb_group_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k8(const Exl3W4A8PrepackGroupArgs a) {
+     m24_prepack_nb_group_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_nb_group_k12(const Exl3W4A8PrepackGroupArgs a) {
+     m24_prepack_nb_group_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_f16_nb_group_k6(const Exl3F16PrepackGroupArgs a) {
++    m24_prepack_f16_nb_group_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_prepack_f16_nb_group_k8(const Exl3F16PrepackGroupArgs a) {
+     m24_prepack_f16_nb_group_body<8>(a);
+ }
+@@ -369,18 +463,27 @@ extern "C" __global__ void TF_M24_WIDE_LB256 tf_exl3_m24_dense_i8_nb128(const Ex
+ extern "C" __global__ void TF_M24_WIDE_LB256 tf_exl3_m24_dense_i8_group_nb128(const Exl3W4A8DenseGroupArgs a) {
+     m24_dense_group_nb128_body(a);
+ }
++extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k6(const Exl3W4A8MoeGateUpSplitArgs a) {
++    m24_moe_gu_split_i8_body<6>(a);
++}
+ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k8(const Exl3W4A8MoeGateUpSplitArgs a) {
+     m24_moe_gu_split_i8_body<8>(a);
+ }
+ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_split_i8_k12(const Exl3W4A8MoeGateUpSplitArgs a) {
+     m24_moe_gu_split_i8_body<12>(a);
+ }
++extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k6(const Exl3W4A8MoeDownArgs a) {
++    m24_moe_dn_i8_q_body<6>(a);
++}
+ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k8(const Exl3W4A8MoeDownArgs a) {
+     m24_moe_dn_i8_q_body<8>(a);
+ }
+ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_i8_q_k12(const Exl3W4A8MoeDownArgs a) {
+     m24_moe_dn_i8_q_body<12>(a);
+ }
++extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_acc_i8_k6(const Exl3W4A8MoeDownAccArgs a) {
++    m24_moe_dn_acc_i8_body<6>(a);
++}
+ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_dn_acc_i8_k8(const Exl3W4A8MoeDownAccArgs a) {
+     m24_moe_dn_acc_i8_body<8>(a);
+ }
+@@ -396,12 +499,18 @@ extern "C" __global__ void TF_M24_WIDE_LB512 tf_exl3_m24_moe_gu_fused_i8_k8(cons
+ extern "C" __global__ void __launch_bounds__(128) tf_exl3_m24_moe_rot_in_tok(const Exl3W4A8MoeRotInTokArgs a) {
+     m24_moe_rot_in_tok_body(a);
+ }
++extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k6(const Exl3M24GdnAnchorArgs a) {
++    m24_dec_i8_gdn_anchor_body<6, 8>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k8(const Exl3M24GdnAnchorArgs a) {
+     m24_dec_i8_gdn_anchor_body<8, 8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_m8_k12(const Exl3M24GdnAnchorArgs a) {
+     m24_dec_i8_gdn_anchor_body<12, 8>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_k6(const Exl3M24GdnAnchorArgs a) {
++    m24_dec_i8_gdn_anchor_body<6, 16>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anchor_k8(const Exl3M24GdnAnchorArgs a) {
+     m24_dec_i8_gdn_anchor_body<8, 16>(a);
+ }
+@@ -410,6 +519,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) tf_exl3_m24_dec_i8_gdn_anch
+ }
+ 
+ 
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k6(const Exl3M24MmArgs a) {
++    m24_mm16_f16_m32_body<6>(a, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k8(const Exl3M24MmArgs a) {
+     m24_mm16_f16_m32_body<8>(a, blockIdx.x);
+ }
+@@ -419,18 +531,27 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_m32_k12(c
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_mm16_f16_group_m32(const Exl3M24GroupArgs a) {
+     m24_mm16_f16_group_m32_body(a);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_m32_k6(const Exl3M24MmArgs a) {
++    m24_dec_i8_m32_body<6>(a, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_m32_k8(const Exl3M24MmArgs a) {
+     m24_dec_i8_m32_body<8>(a, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_m32_k12(const Exl3M24MmArgs a) {
+     m24_dec_i8_m32_body<12>(a, blockIdx.x);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_group_m32_k6(const Exl3M24GroupArgs a) {
++    m24_dec_i8_group_m32_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_group_m32_k8(const Exl3M24GroupArgs a) {
+     m24_dec_i8_group_m32_body<8>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_group_m32_k12(const Exl3M24GroupArgs a) {
+     m24_dec_i8_group_m32_body<12>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_m32_k6(const Exl3M24GnormArgs a) {
++    m24_dec_i8_gnorm_m32_body<6>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_gnorm_m32_k8(const Exl3M24GnormArgs a) {
+     m24_dec_i8_gnorm_m32_body<8>(a);
+ }
+@@ -445,24 +566,36 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_rot_q128_group(con
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_gnorm_rot_q128(const Exl3M24GnormRotQ128Args a) {
+     m24_gnorm_rot_q128_body(a);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k6(const Exl3M24PrArgs a) {
++    m24_dec_i8_pr_core<6, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k8(const Exl3M24PrArgs a) {
+     m24_dec_i8_pr_core<8, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_m32_k12(const Exl3M24PrArgs a) {
+     m24_dec_i8_pr_core<12, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k6(const Exl3M24PrArgs a) {
++    m24_dec_i8_pr_core<6, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k8(const Exl3M24PrArgs a) {
+     m24_dec_i8_pr_core<8, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_m64_k12(const Exl3M24PrArgs a) {
+     m24_dec_i8_pr_core<12, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k6(const Exl3M24PrGroupArgs a) {
++    m24_dec_i8_pr_group_body<6, 2>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k8(const Exl3M24PrGroupArgs a) {
+     m24_dec_i8_pr_group_body<8, 2>(a);
+ }
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_dec_i8_pr_group_m32_k12(const Exl3M24PrGroupArgs a) {
+     m24_dec_i8_pr_group_body<12, 2>(a);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m64_k6(const Exl3M24PrGroupArgs a) {
++    m24_dec_i8_pr_group_body<6, 4>(a);
++}
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m64_k8(const Exl3M24PrGroupArgs a) {
+     m24_dec_i8_pr_group_body<8, 4>(a);
+ }
+@@ -473,12 +606,18 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_dec_i8_pr_group_m6
+ extern "C" __global__ void __launch_bounds__(256) tf_exl3_m24_rot_f16_group(const Exl3M24RotF16Args a) {
+     m24_rot_f16_group_body(a);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k6(const Exl3M24PrF16Args a) {
++    m24_mm16_f16_pr_core<6, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k8(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<8, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m32_k12(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<12, 2>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
++extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k6(const Exl3M24PrF16Args a) {
++    m24_mm16_f16_pr_core<6, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
++}
+ extern "C" __global__ void __launch_bounds__(256, 4) tf_exl3_m24_mm16_f16_pr_m64_k8(const Exl3M24PrF16Args a) {
+     m24_mm16_f16_pr_core<8, 4>(a.mat, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, blockIdx.x, blockIdx.x);
+ }
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_dec_core.hpp b/zig/kernels/hip/exl3/exl3_mul24_dec_core.hpp
+index 9e11cc032a..c536ac0529 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_dec_core.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_dec_core.hpp
+@@ -9,10 +9,14 @@ template <int K2>
+ __device__ __forceinline__ void m24_prefetch_w0(const uint32_t* wp0, int lane,
+                                                 uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+     constexpr int TW = 4 * K2;
++    if constexpr (K2 == 6) {
++        p0 = (lane < TW) ? __builtin_nontemporal_load(gl(wp0 + lane)) : 0u;
++        p1 = (lane < TW) ? __builtin_nontemporal_load(gl(wp0 + TW + lane)) : 0u;
++    } else if constexpr (K2 == 8) {
+     p0 = __builtin_nontemporal_load(gl(wp0 + lane));
+-    if constexpr (K2 == 8) {
+         p1 = __builtin_nontemporal_load(gl(wp0 + 32 + lane));
+     } else {
++        p0 = __builtin_nontemporal_load(gl(wp0 + lane));
+         const int lhi = 32 + (lane & 15);
+         p1 = __builtin_nontemporal_load(gl(wp0 + lhi));
+         p2 = __builtin_nontemporal_load(gl(wp0 + TW + lane));
+@@ -35,7 +39,58 @@ __device__ __forceinline__ void m24_dec_kloop_i8(
+     const int total_steps = n_kb * kSteps;
+     const uint32_t* wp = t_nb + static_cast<long long>((kb_start << 3) + wk) * stride_k + wn * 2 * TW;
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = PREFETCHED ? pre0 : (l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u);
++        uint32_t c1 = PREFETCHED ? pre1 : (l_ok ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u);
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t n1 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        uint32_t p0 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t p1 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 3;
++        const bool m1_fast = (uniform_i32(valid_m) == 1);
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            i32x8 g0 = i32x8{}, g1 = i32x8{};
++            const int8_t* x_row = xs_all + (kb * stride_m + mr) * 128 + wk * 16 + 8 * h;
++#pragma unroll
++            for (int s = 0; s < kSteps; ++s) {
++                const i32x2 xa = *reinterpret_cast<const i32x2*>(x_row + s * (KWK * 16));
++                uint32_t f0 = 0u, f1 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    if (l_ok) f1 = __builtin_nontemporal_load(gl(wp + TW + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                g0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
++                    true, xa, true, decode_mul24_i8_k6_words(c0, lane), g0, false);
++                g1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
++                    true, xa, true, decode_mul24_i8_k6_words(c1, lane), g1, false);
++                c0 = n0; c1 = n1;
++                n0 = p0; n1 = p1;
++                p0 = f0; p1 = f1;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++            const float* sc_kb = xsc_all + kb * stride_m;
++            if (m1_fast) {
++                const float sc = (h == 0) ? sc_kb[0] : 0.f;
++                acc[0][0] = __builtin_fmaf(sc, static_cast<float>(g0[0]), acc[0][0]);
++                acc[1][0] = __builtin_fmaf(sc, static_cast<float>(g1[0]), acc[1][0]);
++            } else {
++#pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    const int rr = 8 * h + r;
++                    const float sc = (rr < valid_m) ? sc_kb[rr] : 0.f;
++                    acc[0][r] = __builtin_fmaf(sc, static_cast<float>(g0[r]), acc[0][r]);
++                    acc[1][r] = __builtin_fmaf(sc, static_cast<float>(g1[r]), acc[1][r]);
++                }
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = PREFETCHED ? pre0 : __builtin_nontemporal_load(gl(wp + lane));
+         uint32_t c1 = PREFETCHED ? pre1 : __builtin_nontemporal_load(gl(wp + 32 + lane));
+         wp += step_stride;
+@@ -153,7 +208,38 @@ __device__ __forceinline__ void m24_dec_kloop_f16(
+     const int total_steps = n_kb * 4;
+     const uint32_t* wp = t_nb + static_cast<long long>((kb_start << 3) + wk) * stride_k + wn * 2 * TW;
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = PREFETCHED ? pre0 : (l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u);
++        uint32_t c1 = PREFETCHED ? pre1 : (l_ok ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u);
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t n1 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 2;
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            const _Float16* x_row = xs_all + (kb * stride_m + mr) * 128 + wk * 16 + 8 * h;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                const f16x8 xa = *reinterpret_cast<const f16x8*>(x_row + s * 32);
++                uint32_t f0 = 0u, f1 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    if (l_ok) f1 = __builtin_nontemporal_load(gl(wp + TW + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
++                    xa, i8_frag_to_f16(decode_mul24_i8_k6_words(c0, lane)), acc[0]);
++                acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
++                    xa, i8_frag_to_f16(decode_mul24_i8_k6_words(c1, lane)), acc[1]);
++                c0 = n0; c1 = n1;
++                n0 = f0; n1 = f1;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = PREFETCHED ? pre0 : __builtin_nontemporal_load(gl(wp + lane));
+         uint32_t c1 = PREFETCHED ? pre1 : __builtin_nontemporal_load(gl(wp + 32 + lane));
+         wp += step_stride;
+@@ -240,7 +326,58 @@ __device__ __forceinline__ void m24_dec_kloop_i8_m32(
+     const int total_steps = n_kb * kSteps;
+     const uint32_t* wp = t_nb + static_cast<long long>((kb_start << 3) + wk) * stride_k + wn * 2 * TW;
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = PREFETCHED ? pre0 : (l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u);
++        uint32_t c1 = PREFETCHED ? pre1 : (l_ok ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u);
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t n1 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        uint32_t p0 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t p1 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 3;
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            i32x8 g00 = i32x8{}, g01 = i32x8{}, g10 = i32x8{}, g11 = i32x8{};
++            const int8_t* x_row0 = xs_all + (kb * stride_m + mr0) * 128 + wk * 16 + 8 * h;
++            const int8_t* x_row1 = xs_all + (kb * stride_m + mr1) * 128 + wk * 16 + 8 * h;
++#pragma unroll
++            for (int s = 0; s < kSteps; ++s) {
++                const i32x2 xa0 = *reinterpret_cast<const i32x2*>(x_row0 + s * (KWK * 16));
++                const i32x2 xa1 = *reinterpret_cast<const i32x2*>(x_row1 + s * (KWK * 16));
++                uint32_t f0 = 0u, f1 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    if (l_ok) f1 = __builtin_nontemporal_load(gl(wp + TW + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                const i32x2 b0 = decode_mul24_i8_k6_words(c0, lane);
++                const i32x2 b1 = decode_mul24_i8_k6_words(c1, lane);
++                g00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa0, true, b0, g00, false);
++                g01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa0, true, b1, g01, false);
++                g10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa1, true, b0, g10, false);
++                g11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa1, true, b1, g11, false);
++                c0 = n0; c1 = n1;
++                n0 = p0; n1 = p1;
++                p0 = f0; p1 = f1;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++            const float* sc_kb = xsc_all + kb * stride_m;
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++                const int rr = 8 * h + r;
++                const float sc0 = sc_kb[rr];
++                const float sc1 = (rr < m1_valid) ? sc_kb[16 + rr] : 0.f;
++                acc0[0][r] = __builtin_fmaf(sc0, static_cast<float>(g00[r]), acc0[0][r]);
++                acc0[1][r] = __builtin_fmaf(sc0, static_cast<float>(g01[r]), acc0[1][r]);
++                acc1[0][r] = __builtin_fmaf(sc1, static_cast<float>(g10[r]), acc1[0][r]);
++                acc1[1][r] = __builtin_fmaf(sc1, static_cast<float>(g11[r]), acc1[1][r]);
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = PREFETCHED ? pre0 : __builtin_nontemporal_load(gl(wp + lane));
+         uint32_t c1 = PREFETCHED ? pre1 : __builtin_nontemporal_load(gl(wp + 32 + lane));
+         wp += step_stride;
+@@ -359,7 +496,42 @@ __device__ __forceinline__ void m24_dec_kloop_f16_m32(
+     const int total_steps = n_kb * 4;
+     const uint32_t* wp = t_nb + static_cast<long long>((kb_start << 3) + wk) * stride_k + wn * 2 * TW;
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = PREFETCHED ? pre0 : (l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u);
++        uint32_t c1 = PREFETCHED ? pre1 : (l_ok ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u);
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        uint32_t n1 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + TW + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 2;
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            const _Float16* x_row0 = xs_all + (kb * stride_m + mr0) * 128 + wk * 16 + 8 * h;
++            const _Float16* x_row1 = xs_all + (kb * stride_m + mr1) * 128 + wk * 16 + 8 * h;
++#pragma unroll
++            for (int s = 0; s < 4; ++s) {
++                const f16x8 xa0 = *reinterpret_cast<const f16x8*>(x_row0 + s * 32);
++                const f16x8 xa1 = *reinterpret_cast<const f16x8*>(x_row1 + s * 32);
++                uint32_t f0 = 0u, f1 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    if (l_ok) f1 = __builtin_nontemporal_load(gl(wp + TW + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                const f16x8 b0 = i8_frag_to_f16(decode_mul24_i8_k6_words(c0, lane));
++                const f16x8 b1 = i8_frag_to_f16(decode_mul24_i8_k6_words(c1, lane));
++                acc0[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa0, b0, acc0[0]);
++                acc0[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa0, b1, acc0[1]);
++                acc1[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa1, b0, acc1[0]);
++                acc1[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa1, b1, acc1[1]);
++                c0 = n0; c1 = n1;
++                n0 = f0; n1 = f1;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = PREFETCHED ? pre0 : __builtin_nontemporal_load(gl(wp + lane));
+         uint32_t c1 = PREFETCHED ? pre1 : __builtin_nontemporal_load(gl(wp + 32 + lane));
+         wp += step_stride;
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_group.hpp b/zig/kernels/hip/exl3/exl3_mul24_group.hpp
+index 8790c4595c..7dbc773bc8 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_group.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_group.hpp
+@@ -129,7 +129,8 @@ __device__ __forceinline__ void m24_mm16_f16_group_body(const Exl3M24GroupArgs&
+     one.K = a.K;
+     one.SK = a.SK;
+     one.rot = 1;
+-    if (m.k2 == 8) m24_mm16_f16_slot<8>(one, nb, gnb, sm);
++    if (m.k2 == 6) m24_mm16_f16_slot<6>(one, nb, gnb, sm);
++    else if (m.k2 == 8) m24_mm16_f16_slot<8>(one, nb, gnb, sm);
+     else m24_mm16_f16_slot<12>(one, nb, gnb, sm);
+ #else
+     (void)a;
+@@ -364,7 +365,8 @@ __device__ __forceinline__ void m24_mm16_f16_group_m32_body(const Exl3M24GroupAr
+     one.K = a.K;
+     one.SK = a.SK;
+     one.rot = 1;
+-    if (m.k2 == 8) m24_mm16_f16_m32_slot<8>(one, nb, gnb, sm);
++    if (m.k2 == 6) m24_mm16_f16_m32_slot<6>(one, nb, gnb, sm);
++    else if (m.k2 == 8) m24_mm16_f16_m32_slot<8>(one, nb, gnb, sm);
+     else m24_mm16_f16_m32_slot<12>(one, nb, gnb, sm);
+ #else
+     (void)a;
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_moe_gu.hpp b/zig/kernels/hip/exl3/exl3_mul24_moe_gu.hpp
+index 33a5768fa3..0946e5cfd3 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_moe_gu.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_moe_gu.hpp
+@@ -32,17 +32,29 @@ __device__ __forceinline__ void m24_moe_256x256_bk64(
+         rx = *gl(reinterpret_cast<const u32x4*>(x_base + xoff));
+         const uint32_t* w0 = uniform_ptr(t_w + static_cast<long long>(2 * k32) * stride_k);
+         const uint32_t* w1 = uniform_ptr(w0 + stride_k);
+-        we0 = __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane)));
+-        wo0 = __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane)));
+-        if constexpr (K2 == 12) {
+-            we1 = __builtin_nontemporal_load(gl(w0 + lhi_off));
+-            wo1 = __builtin_nontemporal_load(gl(w1 + lhi_off));
++        if constexpr (K2 == 6) {
++            we0 = (lane < TW) ? __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane))) : 0u;
++            wo0 = (lane < TW) ? __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane))) : 0u;
++        } else {
++            we0 = __builtin_nontemporal_load(gl(w0 + static_cast<uint32_t>(lane)));
++            wo0 = __builtin_nontemporal_load(gl(w1 + static_cast<uint32_t>(lane)));
++            if constexpr (K2 == 12) {
++                we1 = __builtin_nontemporal_load(gl(w0 + lhi_off));
++                wo1 = __builtin_nontemporal_load(gl(w1 + lhi_off));
++            }
+         }
+     };
+     auto stash32 = [&](int buf, int s) {
+         *reinterpret_cast<u32x2*>(km.xs[buf][s] + i8c_a_off(a_row, 0) + a_half * 8) = u32x2{rx[0], rx[1]};
+         *reinterpret_cast<u32x2*>(km.xs[buf][s] + i8c_a_off(a_row, 1) + a_half * 8) = u32x2{rx[2], rx[3]};
+-        if constexpr (K2 == 8) {
++        if constexpr (K2 == 6) {
++            const i32x2 b0 = decode_mul24_i8_k6_words(we0, lane);
++            const i32x2 b1 = decode_mul24_i8_k6_words(wo0, lane);
++            *reinterpret_cast<u32x4*>(km.ws[buf][s][w_nb_sel] + (w_tile * 32 + lane) * 4) = u32x4{
++                static_cast<uint32_t>(b0[0]), static_cast<uint32_t>(b0[1]),
++                static_cast<uint32_t>(b1[0]), static_cast<uint32_t>(b1[1]),
++            };
++        } else if constexpr (K2 == 8) {
+             const i32x2 b0 = decode_mul24_i8_k8_words(__shfl(we0, (lane - 1) & 31, 32), we0);
+             const i32x2 b1 = decode_mul24_i8_k8_words(__shfl(wo0, (lane - 1) & 31, 32), wo0);
+             *reinterpret_cast<u32x4*>(km.ws[buf][s][w_nb_sel] + (w_tile * 32 + lane) * 4) = u32x4{
+diff --git a/zig/kernels/hip/exl3/exl3_mul24_pr.hpp b/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
+index f944b0cfe0..9da0ca531b 100644
+--- a/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
++++ b/zig/kernels/hip/exl3/exl3_mul24_pr.hpp
+@@ -225,7 +225,68 @@ __device__ __forceinline__ void m24_dec_i8_pr_core(
+     const uint32_t* wp = t_nb + static_cast<long long>(kb_start << 3) * mat.stride_k + wn * TW;
+     const long long step_stride = mat.stride_k;
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        wp += step_stride;
++        uint32_t p0 = (total_steps > 2 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 3;
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            if (kb > 0) lds_barrier();
++            const long long kb_row = static_cast<long long>(kb_start + kb) * M;
++            const int8_t* xq_g = mat.xq + kb_row * 128;
++#pragma unroll
++            for (int it = 0; it < (MT >> 1); ++it) {
++                const int i = it * 256 + tid;
++                if (i < n_vec) {
++                    const int r = i >> 3;
++                    const int q = i & 7;
++                    const uint4 v = *reinterpret_cast<const uint4*>(xq_g + static_cast<long long>(r) * 128 + q * 16);
++                    uint2* dst = reinterpret_cast<uint2*>(&sm.st.xs[r][q * 16]);
++                    dst[0] = make_uint2(v.x, v.y);
++                    dst[1] = make_uint2(v.z, v.w);
++                }
++            }
++            if (tid < M) sm.st.xsc[tid] = mat.xsc[kb_row + tid];
++            lds_barrier();
++
++            i32x8 g[MT];
++#pragma unroll
++            for (int t = 0; t < MT; ++t) g[t] = i32x8{};
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                uint32_t f0 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                const i32x2 b0 = decode_mul24_i8_k6_words(c0, lane);
++#pragma unroll
++                for (int t = 0; t < MT; ++t) {
++                    const i32x2 xa = *reinterpret_cast<const i32x2*>(xs_r[t] + s * 16);
++                    g[t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, xa, true, b0, g[t], false);
++                }
++                c0 = n0;
++                n0 = p0;
++                p0 = f0;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++#pragma unroll
++            for (int t = 0; t < MT; ++t) {
++#pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    const int rr = t * 16 + 8 * h + r;
++                    const float sc = (rr < M) ? sm.st.xsc[rr] : 0.f;
++                    acc[t][r] = __builtin_fmaf(sc, static_cast<float>(g[t][r]), acc[t][r]);
++                }
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = __builtin_nontemporal_load(gl(wp + lane));
+         wp += step_stride;
+         uint32_t n0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+@@ -504,7 +565,52 @@ __device__ __forceinline__ void m24_mm16_f16_pr_core_sm(
+     const long long step_stride = mat.stride_k;
+     const _Float16* xh_base = reinterpret_cast<const _Float16*>(mat.xh);
+ 
+-    if constexpr (K2 == 8) {
++    if constexpr (K2 == 6) {
++        const bool l_ok = (lane < TW);
++        uint32_t c0 = l_ok ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        wp += step_stride;
++        uint32_t n0 = (total_steps > 1 && l_ok) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
++        wp += step_stride;
++        int pref_rem = total_steps - 2;
++
++        for (int kb = 0; kb < n_kb; ++kb) {
++            if (kb > 0) lds_barrier();
++            const long long kb_row = static_cast<long long>(kb_start + kb) * M;
++            const _Float16* xh_g = xh_base + kb_row * 128;
++#pragma unroll
++            for (int it = 0; it < MT; ++it) {
++                const int i = it * 256 + tid;
++                if (i < n_vec) {
++                    const int r = i >> 4;
++                    const int c = i & 15;
++                    const int sw_c = c ^ (r & 7);
++                    *reinterpret_cast<uint4*>(&sm.xh[r][sw_c * 8]) =
++                        *reinterpret_cast<const uint4*>(xh_g + static_cast<long long>(r) * 128 + c * 8);
++                }
++            }
++            lds_barrier();
++
++#pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                uint32_t f0 = 0u;
++                if (pref_rem > 0) {
++                    if (l_ok) f0 = __builtin_nontemporal_load(gl(wp + lane));
++                    wp += step_stride;
++                    --pref_rem;
++                }
++                const f16x8 b0 = i8_frag_to_f16(decode_mul24_i8_k6_words(c0, lane));
++                const uint32_t sx = static_cast<uint32_t>(s * 32);
++#pragma unroll
++                for (int t = 0; t < MT; ++t) {
++                    const f16x8 xa = *reinterpret_cast<const f16x8*>(reinterpret_cast<const char*>(sm.xh) + (xh_off0[t] ^ sx));
++                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa, b0, acc[t]);
++                }
++                c0 = n0;
++                n0 = f0;
++                __builtin_amdgcn_sched_barrier(0);
++            }
++        }
++    } else if constexpr (K2 == 8) {
+         uint32_t c0 = __builtin_nontemporal_load(gl(wp + lane));
+         wp += step_stride;
+         uint32_t n0 = (total_steps > 1) ? __builtin_nontemporal_load(gl(wp + lane)) : 0u;
+@@ -693,7 +799,7 @@ __device__ __forceinline__ void m24_mm16_f16_pr_group_body(const Exl3M24PrF16Gro
+     const Exl3M24PrF16Mat& m = a.mats[mi];
+     const int nb = gnb - m.nb_off;
+     if (nb < 0 || nb * 128 >= m.N) return;
+-    if (m.k2 == 8) {
++    if (m.k2 == 6) { m24_mm16_f16_pr_core_sm<6, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm); } else if (m.k2 == 8) {
+         m24_mm16_f16_pr_core_sm<8, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm);
+     } else {
+         m24_mm16_f16_pr_core_sm<12, MT>(m, a.z, a.flags, a.y_kind, a.M, a.K, a.SK, nb, gnb, sm);
+diff --git a/zig/src/core/contract/hip_records_exl3.zig b/zig/src/core/contract/hip_records_exl3.zig
+index 4dbdaa9171..4f97461845 100644
+--- a/zig/src/core/contract/hip_records_exl3.zig
++++ b/zig/src/core/contract/hip_records_exl3.zig
+@@ -256,27 +256,38 @@ pub const records = [_]Record{
+     gfx12("tf_exl3_moe_wmma_gu", 256, .{ 84, 72, 12868 }),
+     gfx12("tf_exl3_moe_wmma_dn", 256, .{ 70, 63, 12868 }),
+     gfx12("tf_exl3_hc_norm_gates_mix_i8_wmma_m1_b", 256, .{ 110, 38, 8196 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dense_f16_k6", 256, .{ 188, 38, 25344 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_f16_k8", 256, .{ 186, 38, 25600 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_f16_k12", 256, .{ 187, 38, 26112 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_f16_k6", 256, .{ 173, 49, 27648 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_f16_k8", 256, .{ 171, 48, 28672 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_f16_k12", 256, .{ 174, 48, 30720 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_f16_k6", 256, .{ 98, 39, 13824 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_f16_k8", 256, .{ 96, 39, 14336 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_f16_k12", 256, .{ 99, 40, 15360 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_k6", 256, .{ 218, 26, 19456 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_k8", 256, .{ 218, 26, 20480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_k12", 256, .{ 218, 26, 22528 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_i8_k6", 512, .{ 172, 56, 38912 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_i8_k8", 512, .{ 166, 56, 40960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_i8_k12", 512, .{ 172, 56, 45056 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_k6", 256, .{ 173, 44, 19456 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_k8", 256, .{ 167, 44, 20480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_k12", 256, .{ 173, 44, 22528 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_k6", 256, .{ 53, 56, 8196 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_k8", 256, .{ 48, 55, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_k12", 256, .{ 58, 58, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_group", 256, .{ 59, 71, 16384 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_list_k6", 256, .{ 53, 63, 8196 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_list_k8", 256, .{ 48, 62, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_list_k12", 256, .{ 58, 65, 16384 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_k6", 256, .{ 70, 70, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_k8", 256, .{ 63, 69, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_k12", 256, .{ 74, 72, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_k6", 256, .{ 70, 74, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_k8", 256, .{ 63, 73, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_k12", 256, .{ 74, 76, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_k6", 256, .{ 81, 74, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_k8", 256, .{ 74, 72, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_k12", 256, .{ 85, 76, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_gu_i8_k8", 256, .{ 83, 86, 15912 }),
+@@ -285,12 +296,16 @@ pub const records = [_]Record{
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_dn_i8_k8", 256, .{ 65, 78, 8520 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_dn_i8_k12", 256, .{ 75, 82, 8520 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_dn_i8_mix", 256, .{ 75, 88, 8520 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k6", 256, .{ 71, 105, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k8", 256, .{ 67, 104, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k6_f16", 256, .{ 70, 106, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k8_f16", 256, .{ 65, 104, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k12", 256, .{ 75, 107, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_k12_f16", 256, .{ 74, 107, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_nb_group_k6", 256, .{ 23, 29, 1536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_nb_group_k8", 256, .{ 17, 46, 2048 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_nb_group_k12", 256, .{ 15, 30, 3072 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_f16_nb_group_k6", 256, .{ 16, 31, 768 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_f16_nb_group_k8", 256, .{ 14, 40, 1024 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_prepack_f16_nb_group_k12", 256, .{ 10, 32, 1536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_wide", 512, .{ 189, 28, 65536 }),
+@@ -298,10 +313,13 @@ pub const records = [_]Record{
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_hc_i8_wide", 512, .{ 189, 69, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_nb128", 256, .{ 192, 26, 24576 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dense_i8_group_nb128", 256, .{ 192, 34, 24576 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_split_i8_k6", 512, .{ 171, 64, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_split_i8_k8", 512, .{ 171, 62, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_gu_split_i8_k12", 512, .{ 169, 64, 65536 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_q_k6", 512, .{ 183, 53, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_q_k8", 512, .{ 183, 52, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_i8_q_k12", 512, .{ 183, 54, 65536 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_acc_i8_k6", 512, .{ 183, 67, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_acc_i8_k8", 512, .{ 184, 66, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dn_acc_i8_k12", 512, .{ 183, 66, 65536 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_silu_rot_in_bf16", 256, .{ 55, 32, 1024 }),
+@@ -311,8 +329,10 @@ pub const records = [_]Record{
+     gfx12("tf_exl3_mm8_rot_gdn_anchor_k16_w4", 256, .{ 88, 102, 12432 }),
+     gfx12("tf_exl3_mm16_rot_gdn_anchor_k12_w4", 256, .{ 89, 102, 20752 }),
+     gfx12("tf_exl3_mm16_rot_gdn_anchor_k16_w4", 256, .{ 81, 102, 20752 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_m8_k6", 256, .{ 82, 96, 10640 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_m8_k8", 256, .{ 75, 96, 10640 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_m8_k12", 256, .{ 86, 96, 10640 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_k6", 256, .{ 72, 88, 19088 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_k8", 256, .{ 72, 88, 19088 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gdn_anchor_k12", 256, .{ 74, 88, 19088 }),
+     gfx12("tf_exl3_moe_wmma_gudn_8", 256, .{ 89, 72, 13088 }),
+@@ -324,28 +344,38 @@ pub const records = [_]Record{
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_gudn_i8_k8", 256, .{ 101, 102, 9184 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_gudn_i8_k12", 256, .{ 117, 105, 9184 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_moe_dec_gudn_i8_mix", 256, .{ 119, 107, 9184 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_m32_k6", 256, .{ 74, 58, 8196 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_m32_k8", 256, .{ 69, 58, 8196 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_m32_k12", 256, .{ 79, 60, 8196 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_group_m32", 256, .{ 80, 72, 8196 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_m32_k6", 256, .{ 106, 67, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_m32_k8", 256, .{ 99, 67, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_m32_k12", 256, .{ 110, 69, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_m32_k6", 256, .{ 106, 70, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_m32_k8", 256, .{ 99, 69, 15844 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_group_m32_k12", 256, .{ 110, 72, 15844 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_m32_k6", 256, .{ 111, 70, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_m32_k8", 256, .{ 104, 68, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_gnorm_m32_k12", 256, .{ 115, 72, 8452 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_rot_q128_group", 256, .{ 16, 12, 0 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_gnorm_rot_q128", 256, .{ 26, 22, 0 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k6", 256, .{ 69, 50, 4480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k8", 256, .{ 66, 44, 4480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m32_k12", 256, .{ 73, 52, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k6", 256, .{ 122, 70, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k8", 256, .{ 119, 62, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_m64_k12", 256, .{ 127, 72, 8960 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k6", 256, .{ 67, 50, 4480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k8", 256, .{ 64, 48, 4480 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m32_k12", 256, .{ 71, 52, 4480 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k6", 256, .{ 122, 66, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k8", 256, .{ 117, 64, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_dec_i8_pr_group_m64_k12", 256, .{ 127, 68, 8960 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_rot_f16_group", 256, .{ 14, 12, 0 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k6", 256, .{ 56, 32, 8192 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k8", 256, .{ 53, 34, 8192 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m32_k12", 256, .{ 63, 31, 8192 }),
++    gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k6", 256, .{ 92, 33, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k8", 256, .{ 89, 46, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_m64_k12", 256, .{ 100, 36, 16384 }),
+     gfx12Img("exl3_mul24", "tf_exl3_m24_mm16_f16_pr_group_m32", 256, .{ 64, 41, 8192 }),
+diff --git a/zig/src/core/quant/exl3.zig b/zig/src/core/quant/exl3.zig
+index 4d510a3736..d82654f3d7 100644
+--- a/zig/src/core/quant/exl3.zig
++++ b/zig/src/core/quant/exl3.zig
+@@ -25,12 +25,12 @@ pub fn halvesOf(last: usize) ?u8 {
+ 
+ /// True when an EXL3 matrix can be packed into N-block-major [N/128, K/16, 8_tiles, 4*halves] bursts without padding.
+ pub fn canPackNb(k: usize, n: usize, halves: u8) bool {
+-    return (halves == 8 or halves == 10 or halves == 12 or halves == 16) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
++    return (halves == 6 or halves == 8 or halves == 10 or halves == 12 or halves == 16) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
+ }
+ 
+ /// True when a mul24 matrix can be packed into N-block-major kb128 u32x4 wave bursts without padding.
+ pub fn canPackMul24Nb(k: usize, n: usize, halves: u8) bool {
+-    return (halves == 8 or halves == 12) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
++    return (halves == 6 or halves == 8 or halves == 12) and k >= 128 and n >= 128 and k % 128 == 0 and n % 128 == 0;
+ }
+ 
+ /// Exact same-size permutation of raw [K/16, N/16, 4*halves] u32 -> N-block-major [N/128, K/16, 8_tiles, 4*halves].
+@@ -66,7 +66,7 @@ test "a trellis's width from its tiles: whole bits only" {
+ }
+ 
+ test "packMul24Nb is a bijection preserving every word across k8 and k12" {
+-    for ([_]u8{ 8, 12 }) |halves| {
++    for ([_]u8{ 6, 8, 12 }) |halves| {
+         const k: usize = 256;
+         const n: usize = 256;
+         const tw: usize = @as(usize, halves) * 4;
+diff --git a/zig/src/families/muse_glimmer/load.zig b/zig/src/families/muse_glimmer/load.zig
+index 7a819a849c..de42190d63 100644
+--- a/zig/src/families/muse_glimmer/load.zig
++++ b/zig/src/families/muse_glimmer/load.zig
+@@ -122,7 +122,7 @@ fn loadExl3(a: Allocator, up: *hip.Upload, ck: *Checkpoint, stem: []const u8, ex
+     if (tr.dtype != .i16 or tr.rank != 3) return error.UnexpectedExl3Tensor;
+     const halves = quant.exl3.halvesOf(tr.shape[2]) orelse return error.UnsupportedExl3Width;
+     if (hip.launches.exl3.widthIndex(halves) == null) return error.UnsupportedExl3Width;
+-    if (mul24 and halves != 8 and halves != 12) return error.UnsupportedExl3Width;
++    if (mul24 and halves != 6 and halves != 8 and halves != 12) return error.UnsupportedExl3Width;
+     const k = tr.shape[0] * 16;
+     const n = tr.shape[1] * 16;
+     if (k != expect_k or n < min_n) return error.UnexpectedExl3Tensor;
+diff --git a/zig/src/hip/launches/exl3_mul24.zig b/zig/src/hip/launches/exl3_mul24.zig
+index f8a171d1b5..6d9460750f 100644
+--- a/zig/src/hip/launches/exl3_mul24.zig
++++ b/zig/src/hip/launches/exl3_mul24.zig
+@@ -17,7 +17,7 @@ const dim = util.dim;
+ const invalid = util.invalid;
+ const most_yz: usize = launch.most_yz;
+ 
+-pub const widths = [_]u32{ 8, 12 };
++pub const widths = [_]u32{ 6, 8, 12 };
+ pub const dense_bm: usize = 256;
+ pub const moe_bm_f16: usize = 128;
+ pub const moe_bm_i8: usize = 256;
+@@ -26,8 +26,9 @@ pub const max_group: usize = 4;
+ 
+ pub fn widthIdx(halves: u32) ?usize {
+     return switch (halves) {
+-        8 => 0,
+-        12 => 1,
++        6 => 0,
++        8 => 1,
++        12 => 2,
+         else => null,
+     };
+ }
+@@ -334,103 +335,104 @@ pub const MoeDecDnArgs = extern struct {
+ };
+ 
+ pub const Fns = struct {
+-    dense_f16: [2]Function,
+-    moe_gu_f16: [2]Function,
+-    moe_dn_f16: [2]Function,
+-    dense_i8: [2]Function,
+-    moe_gu_i8: [2]Function,
+-    moe_dn_i8: [2]Function,
+-    mm16_f16: [2]Function,
+-    mm16_f16_m32: [2]Function,
++    dense_f16: [3]Function,
++    moe_gu_f16: [3]Function,
++    moe_dn_f16: [3]Function,
++    dense_i8: [3]Function,
++    moe_gu_i8: [3]Function,
++    moe_dn_i8: [3]Function,
++    mm16_f16: [3]Function,
++    mm16_f16_m32: [3]Function,
+     mm16_f16_group: Function,
+     mm16_f16_group_m32: Function,
+-    mm16_list: [2]Function,
+-    dec_i8: [2]Function,
+-    dec_i8_m32: [2]Function,
+-    dec_i8_group: [2]Function,
+-    dec_i8_group_m32: [2]Function,
+-    dec_i8_gnorm: [2]Function,
+-    dec_i8_gnorm_m32: [2]Function,
++    mm16_list: [3]Function,
++    dec_i8: [3]Function,
++    dec_i8_m32: [3]Function,
++    dec_i8_group: [3]Function,
++    dec_i8_group_m32: [3]Function,
++    dec_i8_gnorm: [3]Function,
++    dec_i8_gnorm_m32: [3]Function,
+     rot_q128_group: Function,
+     gnorm_rot_q128: Function,
+-    dec_i8_pr_m32: [2]Function,
+-    dec_i8_pr_m64: [2]Function,
+-    dec_i8_pr_group_m32: [2]Function,
+-    dec_i8_pr_group_m64: [2]Function,
++    dec_i8_pr_m32: [3]Function,
++    dec_i8_pr_m64: [3]Function,
++    dec_i8_pr_group_m32: [3]Function,
++    dec_i8_pr_group_m64: [3]Function,
+     rot_f16_group: Function,
+-    mm16_f16_pr_m32: [2]Function,
+-    mm16_f16_pr_m64: [2]Function,
++    mm16_f16_pr_m32: [3]Function,
++    mm16_f16_pr_m64: [3]Function,
+     mm16_f16_pr_group_m32: Function,
+     mm16_f16_pr_group_m64: Function,
+-    dec_i8_gdn: [2][2]Function,
+-    dec_i8_gdn_anchor_m8: [2]Function,
+-    dec_i8_gdn_anchor: [2]Function,
++    dec_i8_gdn: [3][2]Function,
++    dec_i8_gdn_anchor_m8: [3]Function,
++    dec_i8_gdn_anchor: [3]Function,
+     moe_dec_gu: [3]Function,
+     moe_dec_dn: [3]Function,
+     moe_dec_gudn: [3]Function,
+-    prepack_nb_group: [2]Function,
+-    prepack_f16_nb_group: [2]Function,
++    prepack_nb_group: [3]Function,
++    prepack_f16_nb_group: [3]Function,
+     dense_i8_wide: Function,
+     dense_i8_group_wide: Function,
+     dense_hc_i8_wide: Function,
+     dense_i8_nb128: Function,
+     dense_i8_group_nb128: Function,
+-    moe_gu_split_i8: [2]Function,
+-    moe_dn_i8_q: [2]Function,
+-    moe_dn_acc_i8: [2]Function,
++    moe_gu_split_i8: [3]Function,
++    moe_dn_i8_q: [3]Function,
++    moe_dn_acc_i8: [3]Function,
+     moe_silu_rot_in_bf16: Function,
+     moe_gu_fused_i8_k8: Function,
+     moe_rot_in_tok: Function,
+ 
+     pub fn load(mod: Module) Error!Fns {
+         return .{
+-            .dense_f16 = .{ try mod.function("tf_exl3_m24_dense_f16_k8"), try mod.function("tf_exl3_m24_dense_f16_k12") },
+-            .moe_gu_f16 = .{ try mod.function("tf_exl3_m24_moe_gu_f16_k8"), try mod.function("tf_exl3_m24_moe_gu_f16_k12") },
+-            .moe_dn_f16 = .{ try mod.function("tf_exl3_m24_moe_dn_f16_k8"), try mod.function("tf_exl3_m24_moe_dn_f16_k12") },
+-            .dense_i8 = .{ try mod.function("tf_exl3_m24_dense_i8_k8"), try mod.function("tf_exl3_m24_dense_i8_k12") },
+-            .moe_gu_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_i8_k12") },
+-            .moe_dn_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_k12") },
+-            .mm16_f16 = .{ try mod.function("tf_exl3_m24_mm16_f16_k8"), try mod.function("tf_exl3_m24_mm16_f16_k12") },
+-            .mm16_f16_m32 = .{ try mod.function("tf_exl3_m24_mm16_f16_m32_k8"), try mod.function("tf_exl3_m24_mm16_f16_m32_k12") },
++            .dense_f16 = .{ try mod.function("tf_exl3_m24_dense_f16_k6"), try mod.function("tf_exl3_m24_dense_f16_k8"), try mod.function("tf_exl3_m24_dense_f16_k12") },
++            .moe_gu_f16 = .{ try mod.function("tf_exl3_m24_moe_gu_f16_k6"), try mod.function("tf_exl3_m24_moe_gu_f16_k8"), try mod.function("tf_exl3_m24_moe_gu_f16_k12") },
++            .moe_dn_f16 = .{ try mod.function("tf_exl3_m24_moe_dn_f16_k6"), try mod.function("tf_exl3_m24_moe_dn_f16_k8"), try mod.function("tf_exl3_m24_moe_dn_f16_k12") },
++            .dense_i8 = .{ try mod.function("tf_exl3_m24_dense_i8_k6"), try mod.function("tf_exl3_m24_dense_i8_k8"), try mod.function("tf_exl3_m24_dense_i8_k12") },
++            .moe_gu_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_i8_k6"), try mod.function("tf_exl3_m24_moe_gu_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_i8_k12") },
++            .moe_dn_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_i8_k6"), try mod.function("tf_exl3_m24_moe_dn_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_k12") },
++            .mm16_f16 = .{ try mod.function("tf_exl3_m24_mm16_f16_k6"), try mod.function("tf_exl3_m24_mm16_f16_k8"), try mod.function("tf_exl3_m24_mm16_f16_k12") },
++            .mm16_f16_m32 = .{ try mod.function("tf_exl3_m24_mm16_f16_m32_k6"), try mod.function("tf_exl3_m24_mm16_f16_m32_k8"), try mod.function("tf_exl3_m24_mm16_f16_m32_k12") },
+             .mm16_f16_group = try mod.function("tf_exl3_m24_mm16_f16_group"),
+             .mm16_f16_group_m32 = try mod.function("tf_exl3_m24_mm16_f16_group_m32"),
+-            .mm16_list = .{ try mod.function("tf_exl3_m24_mm16_list_k8"), try mod.function("tf_exl3_m24_mm16_list_k12") },
+-            .dec_i8 = .{ try mod.function("tf_exl3_m24_dec_i8_k8"), try mod.function("tf_exl3_m24_dec_i8_k12") },
+-            .dec_i8_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_m32_k12") },
+-            .dec_i8_group = .{ try mod.function("tf_exl3_m24_dec_i8_group_k8"), try mod.function("tf_exl3_m24_dec_i8_group_k12") },
+-            .dec_i8_group_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_group_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_group_m32_k12") },
+-            .dec_i8_gnorm = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_k12") },
+-            .dec_i8_gnorm_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k12") },
++            .mm16_list = .{ try mod.function("tf_exl3_m24_mm16_list_k6"), try mod.function("tf_exl3_m24_mm16_list_k8"), try mod.function("tf_exl3_m24_mm16_list_k12") },
++            .dec_i8 = .{ try mod.function("tf_exl3_m24_dec_i8_k6"), try mod.function("tf_exl3_m24_dec_i8_k8"), try mod.function("tf_exl3_m24_dec_i8_k12") },
++            .dec_i8_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_m32_k12") },
++            .dec_i8_group = .{ try mod.function("tf_exl3_m24_dec_i8_group_k6"), try mod.function("tf_exl3_m24_dec_i8_group_k8"), try mod.function("tf_exl3_m24_dec_i8_group_k12") },
++            .dec_i8_group_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_group_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_group_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_group_m32_k12") },
++            .dec_i8_gnorm = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_k6"), try mod.function("tf_exl3_m24_dec_i8_gnorm_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_k12") },
++            .dec_i8_gnorm_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_gnorm_m32_k12") },
+             .rot_q128_group = try mod.function("tf_exl3_m24_rot_q128_group"),
+             .gnorm_rot_q128 = try mod.function("tf_exl3_m24_gnorm_rot_q128"),
+-            .dec_i8_pr_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k12") },
+-            .dec_i8_pr_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k12") },
+-            .dec_i8_pr_group_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k12") },
+-            .dec_i8_pr_group_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k12") },
++            .dec_i8_pr_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m32_k12") },
++            .dec_i8_pr_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_m64_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_m64_k12") },
++            .dec_i8_pr_group_m32 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m32_k12") },
++            .dec_i8_pr_group_m64 = .{ try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k6"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k8"), try mod.function("tf_exl3_m24_dec_i8_pr_group_m64_k12") },
+             .rot_f16_group = try mod.function("tf_exl3_m24_rot_f16_group"),
+-            .mm16_f16_pr_m32 = .{ try mod.function("tf_exl3_m24_mm16_f16_pr_m32_k8"), try mod.function("tf_exl3_m24_mm16_f16_pr_m32_k12") },
+-            .mm16_f16_pr_m64 = .{ try mod.function("tf_exl3_m24_mm16_f16_pr_m64_k8"), try mod.function("tf_exl3_m24_mm16_f16_pr_m64_k12") },
++            .mm16_f16_pr_m32 = .{ try mod.function("tf_exl3_m24_mm16_f16_pr_m32_k6"), try mod.function("tf_exl3_m24_mm16_f16_pr_m32_k8"), try mod.function("tf_exl3_m24_mm16_f16_pr_m32_k12") },
++            .mm16_f16_pr_m64 = .{ try mod.function("tf_exl3_m24_mm16_f16_pr_m64_k6"), try mod.function("tf_exl3_m24_mm16_f16_pr_m64_k8"), try mod.function("tf_exl3_m24_mm16_f16_pr_m64_k12") },
+             .mm16_f16_pr_group_m32 = try mod.function("tf_exl3_m24_mm16_f16_pr_group_m32"),
+             .mm16_f16_pr_group_m64 = try mod.function("tf_exl3_m24_mm16_f16_pr_group_m64"),
+             .dec_i8_gdn = .{
++                .{ try mod.function("tf_exl3_m24_dec_i8_gdn_k6"), try mod.function("tf_exl3_m24_dec_i8_gdn_k6_f16") },
+                 .{ try mod.function("tf_exl3_m24_dec_i8_gdn_k8"), try mod.function("tf_exl3_m24_dec_i8_gdn_k8_f16") },
+                 .{ try mod.function("tf_exl3_m24_dec_i8_gdn_k12"), try mod.function("tf_exl3_m24_dec_i8_gdn_k12_f16") },
+             },
+-            .dec_i8_gdn_anchor_m8 = .{ try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_m8_k8"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_m8_k12") },
+-            .dec_i8_gdn_anchor = .{ try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_k8"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_k12") },
++            .dec_i8_gdn_anchor_m8 = .{ try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_m8_k6"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_m8_k8"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_m8_k12") },
++            .dec_i8_gdn_anchor = .{ try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_k6"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_k8"), try mod.function("tf_exl3_m24_dec_i8_gdn_anchor_k12") },
+             .moe_dec_gu = .{ try mod.function("tf_exl3_m24_moe_dec_gu_i8_k8"), try mod.function("tf_exl3_m24_moe_dec_gu_i8_k12"), try mod.function("tf_exl3_m24_moe_dec_gu_i8_mix") },
+             .moe_dec_dn = .{ try mod.function("tf_exl3_m24_moe_dec_dn_i8_k8"), try mod.function("tf_exl3_m24_moe_dec_dn_i8_k12"), try mod.function("tf_exl3_m24_moe_dec_dn_i8_mix") },
+             .moe_dec_gudn = .{ try mod.function("tf_exl3_m24_moe_dec_gudn_i8_k8"), try mod.function("tf_exl3_m24_moe_dec_gudn_i8_k12"), try mod.function("tf_exl3_m24_moe_dec_gudn_i8_mix") },
+-            .prepack_nb_group = .{ try mod.function("tf_exl3_m24_prepack_nb_group_k8"), try mod.function("tf_exl3_m24_prepack_nb_group_k12") },
+-            .prepack_f16_nb_group = .{ try mod.function("tf_exl3_m24_prepack_f16_nb_group_k8"), try mod.function("tf_exl3_m24_prepack_f16_nb_group_k12") },
++            .prepack_nb_group = .{ try mod.function("tf_exl3_m24_prepack_nb_group_k6"), try mod.function("tf_exl3_m24_prepack_nb_group_k8"), try mod.function("tf_exl3_m24_prepack_nb_group_k12") },
++            .prepack_f16_nb_group = .{ try mod.function("tf_exl3_m24_prepack_f16_nb_group_k6"), try mod.function("tf_exl3_m24_prepack_f16_nb_group_k8"), try mod.function("tf_exl3_m24_prepack_f16_nb_group_k12") },
+             .dense_i8_wide = try mod.function("tf_exl3_m24_dense_i8_wide"),
+             .dense_i8_group_wide = try mod.function("tf_exl3_m24_dense_i8_group_wide"),
+             .dense_hc_i8_wide = try mod.function("tf_exl3_m24_dense_hc_i8_wide"),
+             .dense_i8_nb128 = try mod.function("tf_exl3_m24_dense_i8_nb128"),
+             .dense_i8_group_nb128 = try mod.function("tf_exl3_m24_dense_i8_group_nb128"),
+-            .moe_gu_split_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_split_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_split_i8_k12") },
+-            .moe_dn_i8_q = .{ try mod.function("tf_exl3_m24_moe_dn_i8_q_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_q_k12") },
+-            .moe_dn_acc_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_acc_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_i8_k12") },
++            .moe_gu_split_i8 = .{ try mod.function("tf_exl3_m24_moe_gu_split_i8_k6"), try mod.function("tf_exl3_m24_moe_gu_split_i8_k8"), try mod.function("tf_exl3_m24_moe_gu_split_i8_k12") },
++            .moe_dn_i8_q = .{ try mod.function("tf_exl3_m24_moe_dn_i8_q_k6"), try mod.function("tf_exl3_m24_moe_dn_i8_q_k8"), try mod.function("tf_exl3_m24_moe_dn_i8_q_k12") },
++            .moe_dn_acc_i8 = .{ try mod.function("tf_exl3_m24_moe_dn_acc_i8_k6"), try mod.function("tf_exl3_m24_moe_dn_acc_i8_k8"), try mod.function("tf_exl3_m24_moe_dn_acc_i8_k12") },
+             .moe_silu_rot_in_bf16 = try mod.function("tf_exl3_m24_moe_silu_rot_in_bf16"),
+             .moe_gu_fused_i8_k8 = try mod.function("tf_exl3_m24_moe_gu_fused_i8_k8"),
+             .moe_rot_in_tok = try mod.function("tf_exl3_m24_moe_rot_in_tok"),
+diff --git a/zig/src/hip/ops/exl3_mul24_pf.zig b/zig/src/hip/ops/exl3_mul24_pf.zig
+index 17cca44fe8..f51e1f284c 100644
+--- a/zig/src/hip/ops/exl3_mul24_pf.zig
++++ b/zig/src/hip/ops/exl3_mul24_pf.zig
+@@ -17,7 +17,7 @@ const Matrix = quant.exl3.Matrix;
+ 
+ pub const prepack_min_rows: usize = 512;
+ 
+-/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {8, 12}) into N-block-major signed int8 B fragments.
++/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {6, 8, 12}) into N-block-major signed int8 B fragments.
+ pub fn prepackI8Mats(o: Ops, hs: []const Matrix, mats: []w4a8.DenseMat, k: usize) Error!bool {
+     if (k % 64 != 0 or hs.len == 0 or hs.len > m24.max_group) return false;
+     for (hs, mats[0..hs.len]) |h, mat| {
+@@ -63,7 +63,7 @@ pub fn prepackI8Mats(o: Ops, hs: []const Matrix, mats: []w4a8.DenseMat, k: usize
+     return true;
+ }
+ 
+-/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {8, 12}) into N-block-major exact f16x8 B fragments for ptw1 F16 wide.
++/// Prepacks 1..4 mul24 mats (possibly mixed K2 in {6, 8, 12}) into N-block-major exact f16x8 B fragments for ptw1 F16 wide.
+ pub fn prepackF16Mats(o: Ops, hs: []const Matrix, mats: []pre.DenseMat, k: usize) Error!bool {
+     if (k % 32 != 0 or hs.len == 0 or hs.len > m24.max_group) return false;
+     for (hs, mats[0..hs.len]) |h, mat| {
+-- 
+2.43.0
+

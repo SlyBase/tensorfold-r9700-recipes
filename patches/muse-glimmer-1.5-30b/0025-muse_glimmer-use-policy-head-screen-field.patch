@@ -1,0 +1,25 @@
+From fc6afb0e01a6c7d482e64da6007c8fc40bcf0a26 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 06:12:06 +0000
+Subject: [PATCH] muse_glimmer:use-policy-head-screen-field
+
+---
+ zig/src/families/muse_glimmer/native.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index e5284f4722..cfe7014cbf 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -746,7 +746,7 @@ pub fn open(
+     errdefer e.deinit();
+ 
+     if (drafter_dir) |ddir| {
+-        if (dev.policy.choices().head_screen == .on) {
++        if (dev.policy.head_screen == .on and dev.policy.kernels != .reference) {
+             e.draft2b = try head_screen_mod.Draft2b.attach(gpa, &e.driver, &e.lib, e.stream, e.weights.lm_head, cfg.vocab);
+             if (e.draft2b) |sc| {
+                 std.log.info("muse_glimmer: draft2b head screen attached ({d:.1} MiB, stride={d}, active_vocab={d})", .{
+-- 
+2.43.0
+

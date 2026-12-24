@@ -1,0 +1,481 @@
+From 98ca0e6ddbfde5fbdf33dcc1bb4819a6a756fd11 Mon Sep 17 00:00:00 2001
+From: "slybase-bot[bot]" <slybase-bot[bot]@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:03:45 +0000
+Subject: [PATCH] qwen4 hip: add opt-in uint8 prepack copy for GDN out_proj
+ (TF_R1_F1=1)
+
+---
+ zig/src/core/quant/exl3.zig                |   3 +
+ zig/src/f1_host_test.zig                   | 202 +++++++++++++++++++++
+ zig/src/families/flashnext/hip/engine.zig  |   2 +
+ zig/src/families/flashnext/hip/f1_pack.zig |  56 ++++++
+ zig/src/hip/ops/exl3_f1.zig                | 111 +++++++++++
+ zig/src/hip/ops/exl3_int8.zig              |   8 +-
+ zig/src/hip/ops/ops.zig                    |   1 +
+ 7 files changed, 382 insertions(+), 1 deletion(-)
+ create mode 100644 zig/src/f1_host_test.zig
+ create mode 100644 zig/src/families/flashnext/hip/f1_pack.zig
+ create mode 100644 zig/src/hip/ops/exl3_f1.zig
+
+diff --git a/zig/src/core/quant/exl3.zig b/zig/src/core/quant/exl3.zig
+index 4d510a3736..6a00162ce9 100644
+--- a/zig/src/core/quant/exl3.zig
++++ b/zig/src/core/quant/exl3.zig
+@@ -15,6 +15,9 @@ pub const Matrix = struct {
+     mul24: bool = false,
+     /// True when mul24 trellis words are packed as [N/128, K/16, 8_tiles, 4*halves] u32 bursts.
+     packed_nb: bool = false,
++    /// F1 (TF_R1_F1=1): device address of a load-time uint8 prepack copy (1 B a weight, `trellis` order), 0 = none.
++    /// Read only by prefill rows 17..511 outside windows; decode and verify keep `trellis`.
++    int8_pre: u64 = 0,
+ };
+ 
+ /// The bits of a stored trellis from its tile's last dimension (16 a bit), null for a half-bit or odd width.
+diff --git a/zig/src/f1_host_test.zig b/zig/src/f1_host_test.zig
+new file mode 100644
+index 0000000000..edbab7e544
+--- /dev/null
++++ b/zig/src/f1_host_test.zig
+@@ -0,0 +1,202 @@
++//! F1 (TF_R1_F1=1) host tests: eligibility, layout, dispatch gate, load-time pack with a fake device. No GPU.
++const std = @import("std");
++const f1 = @import("hip/ops/exl3_f1.zig");
++const Matrix = @import("core/quant/exl3.zig").Matrix;
++
++fn gdn(halves: u8) Matrix {
++    return .{ .trellis = 0x1000, .suh = 0x2000, .svh = 0x3000, .halves = halves, .packed_nb = true };
++}
++
++test "flag: only the exact value 1 turns F1 on" {
++    try std.testing.expect(!f1.enabledFrom(null));
++    for ([_][]const u8{ "", "0", "true", "on", "2", "01", " 1", "1 " }) |v| try std.testing.expect(!f1.enabledFrom(v));
++    try std.testing.expect(f1.enabledFrom("1"));
++}
++
++test "eligible: mul1 k12 GDN out_proj 4096x2048 only" {
++    try std.testing.expect(f1.eligible(gdn(12), 4096, 2048));
++    var mul24 = gdn(12);
++    mul24.mul24 = true;
++    try std.testing.expect(!f1.eligible(mul24, 4096, 2048));
++    try std.testing.expect(!f1.eligible(gdn(8), 4096, 2048));
++    try std.testing.expect(!f1.eligible(gdn(16), 4096, 2048));
++    try std.testing.expect(!f1.eligible(gdn(12), 2048, 4096));
++    try std.testing.expect(!f1.eligible(gdn(12), 4096, 4096));
++    var stack = gdn(12);
++    stack.experts = 4;
++    try std.testing.expect(!f1.eligible(stack, 4096, 2048));
++    var done = gdn(12);
++    done.int8_pre = 0x9000;
++    try std.testing.expect(!f1.eligible(done, 4096, 2048));
++}
++
++test "dispatch gate: prefill rows 17..511, never window, never without copy" {
++    const p: u64 = 0x9000;
++    try std.testing.expect(!f1.usable(true, false, 16, p, 4096, 2048));
++    try std.testing.expect(f1.usable(true, false, 17, p, 4096, 2048));
++    try std.testing.expect(f1.usable(true, false, 90, p, 4096, 2048));
++    try std.testing.expect(f1.usable(true, false, 511, p, 4096, 2048));
++    try std.testing.expect(!f1.usable(true, false, 512, p, 4096, 2048));
++    try std.testing.expect(!f1.usable(true, true, 90, p, 4096, 2048));
++    try std.testing.expect(!f1.usable(false, false, 90, p, 4096, 2048));
++    try std.testing.expect(!f1.usable(true, false, 90, 0, 4096, 2048));
++    try std.testing.expect(!f1.usable(true, false, 90, p, 4096, 4096));
++}
++
++test "layout: strides mirror the existing prepack consumer for packed and raw trellis" {
++    const a = f1.strides(true, 4096, 2048);
++    try std.testing.expectEqual(@as(i64, 8 * 64), a.stride_k);
++    try std.testing.expectEqual(@as(i64, (4096 / 16) * 8 * 64), a.stride_nb);
++    const b = f1.strides(false, 4096, 2048);
++    try std.testing.expectEqual(@as(i64, (2048 / 16) * 64), b.stride_k);
++    try std.testing.expectEqual(@as(i64, 8 * 64), b.stride_nb);
++    try std.testing.expectEqual(@as(usize, 4096 * 2048), f1.copyBytes(4096, 2048));
++    // one uint8 per weight: 64 words (256 B) per 16x16 tile
++    try std.testing.expectEqual(@as(usize, 4096 / 16 * 2048 / 16 * 256), f1.copyBytes(4096, 2048));
++}
++
++const Fake = struct {
++    next: u64 = 0x100000,
++    live: usize = 0,
++    fail_alloc_at: ?usize = null,
++    fail_prepack_at: ?usize = null,
++    fail_sync: bool = false,
++    fail_adopt_at: ?usize = null,
++    allocs: usize = 0,
++    prepacks: usize = 0,
++    syncs: usize = 0,
++    adopts: usize = 0,
++    synced_before_adopt: bool = true,
++    alloc_len: usize = 0,
++    last: struct { halves: u32 = 0, t: u64 = 0, q: u64 = 0, k: usize = 0, n: usize = 0 } = .{},
++    owner: std.ArrayList(u64) = .empty,
++
++    pub const Buf = struct { ptr: u64 };
++    pub fn alloc(s: *Fake, len: usize) !Buf {
++        if (s.fail_alloc_at) |i| if (s.allocs == i) return error.OutOfMemory;
++        s.allocs += 1;
++        s.alloc_len = len;
++        s.live += 1;
++        s.next += 0x10000;
++        return .{ .ptr = s.next };
++    }
++    pub fn free(s: *Fake, b: Buf) void {
++        _ = b;
++        s.live -= 1;
++    }
++    pub fn adopt(s: *Fake, b: Buf) !void {
++        if (s.syncs == 0) s.synced_before_adopt = false;
++        if (s.fail_adopt_at) |i| if (s.adopts == i) return error.OutOfMemory;
++        s.adopts += 1;
++        try s.owner.append(std.testing.allocator, b.ptr);
++    }
++    pub fn prepack(s: *Fake, halves: u32, t: u64, q: u64, k: usize, n: usize) !void {
++        if (s.fail_prepack_at) |i| if (s.prepacks == i) return error.LaunchFailed;
++        s.prepacks += 1;
++        s.last = .{ .halves = halves, .t = t, .q = q, .k = k, .n = n };
++    }
++    pub fn sync(s: *Fake) !void {
++        if (s.fail_sync) return error.SyncFailed;
++        s.syncs += 1;
++    }
++};
++
++const Item = f1.Item(Matrix);
++
++fn items(comptime n: usize, mats: *[n]Matrix, k: usize, nn: usize) [n]Item {
++    var out: [n]Item = undefined;
++    for (&out, mats) |*it, *m| it.* = .{ .mat = m, .k = k, .n = nn };
++    return out;
++}
++
++test "pack: copies only eligible, keeps the original trellis, one sync before commit" {
++    var f: Fake = .{};
++    defer f.owner.deinit(std.testing.allocator);
++    var mats = [_]Matrix{ gdn(12), gdn(12), gdn(8) };
++    const its = items(3, &mats, 4096, 2048);
++    const rep = try f1.pack(Matrix, &f, &its, true);
++    try std.testing.expectEqual(@as(usize, 2), rep.packed_count);
++    try std.testing.expectEqual(@as(usize, 1), rep.skipped);
++    try std.testing.expectEqual(@as(usize, 2 * 4096 * 2048), rep.bytes);
++    try std.testing.expectEqual(@as(usize, 1), f.syncs);
++    try std.testing.expect(f.synced_before_adopt);
++    try std.testing.expectEqual(@as(usize, 4096 * 2048), f.alloc_len);
++    try std.testing.expectEqual(@as(u32, 12), f.last.halves);
++    try std.testing.expectEqual(@as(u64, 0x1000), f.last.t); // source = the stored trellis
++    try std.testing.expectEqual(f.owner.items[1], f.last.q);
++    for (mats[0..2], f.owner.items) |m, p| {
++        try std.testing.expectEqual(p, m.int8_pre);
++        try std.testing.expectEqual(@as(u64, 0x1000), m.trellis); // original kept for decode/verify
++        try std.testing.expectEqual(@as(u64, 0x2000), m.suh);
++        try std.testing.expect(m.packed_nb);
++    }
++    try std.testing.expectEqual(@as(u64, 0), mats[2].int8_pre);
++    try std.testing.expectEqual(@as(usize, 2), f.live); // ownership moved to the weights list, freed there
++}
++
++test "pack: exl3_int8 not on is an error, no allocation" {
++    var f: Fake = .{};
++    defer f.owner.deinit(std.testing.allocator);
++    var mats = [_]Matrix{gdn(12)};
++    const its = items(1, &mats, 4096, 2048);
++    try std.testing.expectError(error.NeedsInt8, f1.pack(Matrix, &f, &its, false));
++    try std.testing.expectEqual(@as(usize, 0), f.allocs);
++    try std.testing.expectEqual(@as(u64, 0), mats[0].int8_pre);
++}
++
++test "pack: nothing eligible is an error, not silent success" {
++    var f: Fake = .{};
++    defer f.owner.deinit(std.testing.allocator);
++    var mats = [_]Matrix{ gdn(8), gdn(16) };
++    const its = items(2, &mats, 4096, 2048);
++    try std.testing.expectError(error.NothingPacked, f1.pack(Matrix, &f, &its, true));
++    try std.testing.expectError(error.NothingPacked, f1.pack(Matrix, &f, &.{}, true));
++    try std.testing.expectEqual(@as(usize, 0), f.allocs);
++}
++
++test "pack: second pack over the same matrices is refused" {
++    var f: Fake = .{};
++    defer f.owner.deinit(std.testing.allocator);
++    var mats = [_]Matrix{gdn(12)};
++    const its = items(1, &mats, 4096, 2048);
++    _ = try f1.pack(Matrix, &f, &its, true);
++    try std.testing.expectError(error.AlreadyPacked, f1.pack(Matrix, &f, &its, true));
++    try std.testing.expectEqual(@as(usize, 1), f.allocs);
++}
++
++test "pack: alloc, launch, sync and adopt failures free everything and leave no pointer" {
++    const Case = struct { alloc: ?usize = null, pre: ?usize = null, sync: bool = false, adopt: ?usize = null, err: anyerror };
++    const cases = [_]Case{
++        .{ .alloc = 2, .err = error.OutOfMemory },
++        .{ .pre = 1, .err = error.LaunchFailed },
++        .{ .sync = true, .err = error.SyncFailed },
++        .{ .adopt = 1, .err = error.OutOfMemory },
++    };
++    for (cases) |c| {
++        var f: Fake = .{ .fail_alloc_at = c.alloc, .fail_prepack_at = c.pre, .fail_sync = c.sync, .fail_adopt_at = c.adopt };
++        defer f.owner.deinit(std.testing.allocator);
++        var mats = [_]Matrix{ gdn(12), gdn(12), gdn(12) };
++        const its = items(3, &mats, 4096, 2048);
++        try std.testing.expectError(c.err, f1.pack(Matrix, &f, &its, true));
++        for (mats) |m| try std.testing.expectEqual(@as(u64, 0), m.int8_pre);
++        // what the owner list already holds is freed with the weights; everything else was freed here
++        try std.testing.expectEqual(f.owner.items.len, f.live);
++    }
++}
++
++test "dispatch counter records hits and reports a silent run" {
++    f1.resetHits();
++    try std.testing.expectError(error.NeverDispatched, f1.requireHits(true));
++    f1.recordHit();
++    f1.recordHit();
++    try std.testing.expectEqual(@as(u64, 2), f1.hits());
++    try f1.requireHits(true);
++    f1.resetHits();
++    try f1.requireHits(false); // F1 off: zero hits is the expected state
++}
++
++test "enabled() reads TF_R1_F1 from the environment (default off in the test run)" {
++    const v = std.c.getenv(f1.env_name);
++    const want = if (v) |p| f1.enabledFrom(std.mem.span(p)) else false;
++    try std.testing.expectEqual(want, f1.enabled());
++}
+diff --git a/zig/src/families/flashnext/hip/engine.zig b/zig/src/families/flashnext/hip/engine.zig
+index 032bf3b1f6..057829fc0b 100644
+--- a/zig/src/families/flashnext/hip/engine.zig
++++ b/zig/src/families/flashnext/hip/engine.zig
+@@ -223,6 +223,7 @@ pub const Engine = struct {
+         e.vision = try vision.Vision.openOptional(gpa, io, &e.driver, e.stream, &e.lib, dir, e.cfg.hidden, e.cfg.vocab, o.vision, o.world, e.act == .bf16);
+         errdefer if (e.vision) |v| v.deinit();
+         if (exl3 and o.policy.head_screen == .on and o.policy.kernels != .reference) e.weights.model.head_screen = try @import("head_screen.zig").build(gpa, &e.driver, &e.lib, e.stream, e.weights.model.head, &e.weights.buffers);
++        if (exl3 and hip.ops.f1.enabled()) try @import("f1_pack.zig").apply(gpa, &e.driver, &e.lib, e.stream, e.weights.layers, &e.weights.buffers, o.policy.exl3_int8 == .on and o.policy.kernels != .reference and e.lib.exl3_prefill_on);
+         e.arena = try hip.Arena.init(&e.driver, try e.fittedScratch());
+         errdefer e.arena.deinit();
+         if (exl3) if (e.weights.model.mtp) |*h| {
+@@ -256,6 +257,7 @@ pub const Engine = struct {
+             .{ e.graphs.captured, @as(f64, @floatFromInt(e.graphs.capture_ns)) / @as(f64, @floatFromInt(e.graphs.captured)) / 1e6, e.graphs.replayed, e.graphs.rounds },
+         );
+         e.graphs.deinit();
++        if (hip.ops.f1.enabled()) hip.ops.f1.requireHits(true) catch std.log.warn("TF_R1_F1=1: the INT8 copies were never used (no prefill of 17..511 rows ran, or the dense_hc dispatch did not take them)", .{});
+         e.deinitRollback();
+         e.pool.deinit(e.gpa);
+         if (e.prompt_tap) |*b| b.free();
+diff --git a/zig/src/families/flashnext/hip/f1_pack.zig b/zig/src/families/flashnext/hip/f1_pack.zig
+new file mode 100644
+index 0000000000..15ee8ce05f
+--- /dev/null
++++ b/zig/src/families/flashnext/hip/f1_pack.zig
+@@ -0,0 +1,56 @@
++//! F1 (`TF_R1_F1=1`, default off): load-time uint8 copy of the GDN `linear_attn.out_proj` matrices (mul1 k12 4096x2048)
++//! with the existing `tf_exl3_w4a8_prepack_k12` kernel. Originals stay; the copies join the weights' buffer list.
++const std = @import("std");
++const hip = @import("hip");
++const core = @import("core");
++const model = @import("model.zig");
++
++const f1 = hip.ops.f1;
++const ptw1 = hip.launches.exl3_w4a8_ptw1;
++const Matrix = core.quant.exl3.Matrix;
++
++const Device = struct {
++    gpa: std.mem.Allocator,
++    d: *const hip.Runtime,
++    l: *const hip.Launcher,
++    stream: hip.Stream,
++    buffers: *std.ArrayList(hip.DeviceBuffer),
++
++    pub const Buf = struct { buf: hip.DeviceBuffer, ptr: u64 };
++    pub fn alloc(s: *Device, len: usize) !Buf {
++        const b = try hip.DeviceBuffer.alloc(s.d, len);
++        return .{ .buf = b, .ptr = b.base() };
++    }
++    pub fn free(s: *Device, b: Buf) void {
++        _ = s;
++        var x = b.buf;
++        x.free();
++    }
++    pub fn adopt(s: *Device, b: Buf) !void {
++        try s.buffers.append(s.gpa, b.buf);
++    }
++    pub fn prepack(s: *Device, halves: u32, t: u64, q: u64, k: usize, n: usize) !void {
++        try ptw1.prepack(s.l, halves, t, q, k, n, s.stream.handle);
++    }
++    pub fn sync(s: *Device) !void {
++        try s.stream.synchronize();
++    }
++};
++
++/// Packs the copies for every GDN out_proj of `layers`. `int8_on`: policy exl3_int8=on with the prefill kernels bound.
++/// Errors (no silent success): exl3_int8 not on, nothing eligible, launch or sync failure.
++pub fn apply(gpa: std.mem.Allocator, d: *const hip.Runtime, l: *const hip.Launcher, stream: hip.Stream, layers: []model.Layer, buffers: *std.ArrayList(hip.DeviceBuffer), int8_on: bool) !void {
++    const Item = f1.Item(Matrix);
++    var list: std.ArrayList(Item) = .empty;
++    defer list.deinit(gpa);
++    for (layers) |*layer| switch (layer.mixer) {
++        .linear => |*lin| if (lin.out.exl3) |*mx| try list.append(gpa, .{ .mat = mx, .k = lin.out.k, .n = lin.out.n }),
++        .sparse => {},
++    };
++    var dev: Device = .{ .gpa = gpa, .d = d, .l = l, .stream = stream, .buffers = buffers };
++    const rep = f1.pack(Matrix, &dev, list.items, int8_on) catch |e| {
++        std.log.err("TF_R1_F1=1 but the INT8 copies were not made: {t} (needs exl3_int8=on and GDN out_proj mul1 k12 4096x2048)", .{e});
++        return e;
++    };
++    std.log.info("TF_R1_F1: {d} GDN out_proj copies packed ({d} MiB), {d} skipped; prefill rows 17..511 only", .{ rep.packed_count, rep.bytes >> 20, rep.skipped });
++}
+diff --git a/zig/src/hip/ops/exl3_f1.zig b/zig/src/hip/ops/exl3_f1.zig
+new file mode 100644
+index 0000000000..5e6759ecc0
+--- /dev/null
++++ b/zig/src/hip/ops/exl3_f1.zig
+@@ -0,0 +1,111 @@
++//! F1 (opt-in `TF_R1_F1=1`): a load-time uint8 prepack copy of Flash Next's GDN `linear_attn.out_proj` (mul1, k12,
++//! K=4096, N=2048) for prefill rows 17..511 outside windows. Pure host logic: eligibility, layout, dispatch gate, load pack.
++const std = @import("std");
++
++pub const env_name = "TF_R1_F1";
++/// Prefill rows served from the copy: [min_rows, max_rows). From `prepack_min_rows` the arena prepack already applies.
++pub const min_rows: usize = 17;
++pub const max_rows: usize = 512;
++pub const k_dim: usize = 4096;
++pub const n_dim: usize = 2048;
++pub const halves: u8 = 12;
++pub const max_items: usize = 256;
++
++pub const Error = error{ NeedsInt8, NothingPacked, AlreadyPacked, TooMany, NeverDispatched };
++
++/// On only for the exact value `1`.
++pub fn enabledFrom(v: ?[]const u8) bool {
++    const s = v orelse return false;
++    return std.mem.eql(u8, s, "1");
++}
++
++pub fn enabled() bool {
++    const p = std.c.getenv(env_name) orelse return false;
++    return enabledFrom(std.mem.span(p));
++}
++
++/// The matrix `m` (K=`k`, N=`n`) takes a copy: mul1 k12 4096x2048, single, not yet copied.
++pub fn eligible(m: anytype, k: usize, n: usize) bool {
++    return m.halves == halves and !m.mul24 and m.experts == 1 and m.int8_pre == 0 and k == k_dim and n == n_dim;
++}
++
++/// Prefill dispatch: a copy exists, 17..511 rows, prefill and not a window (decode and verify).
++pub fn usable(prefill: bool, window: bool, rows: usize, int8_pre: u64, k: usize, n: usize) bool {
++    return prefill and !window and int8_pre != 0 and rows >= min_rows and rows < max_rows and k == k_dim and n == n_dim;
++}
++
++pub const Strides = struct { stride_k: i64, stride_nb: i64 };
++
++/// Strides (32-bit words) of the copy, the same the arena prepack consumer uses: tile order follows the stored trellis.
++pub fn strides(packed_nb: bool, k: usize, n: usize) Strides {
++    if (packed_nb) {
++        const sk: i64 = 8 * 64;
++        return .{ .stride_k = sk, .stride_nb = @as(i64, @intCast(k / 16)) * sk };
++    }
++    return .{ .stride_k = @intCast((n / 16) * 64), .stride_nb = 8 * 64 };
++}
++
++pub fn copyBytes(k: usize, n: usize) usize {
++    return k * n;
++}
++
++var hit_count: std.atomic.Value(u64) = .init(0);
++pub fn recordHit() void {
++    _ = hit_count.fetchAdd(1, .monotonic);
++}
++pub fn hits() u64 {
++    return hit_count.load(.monotonic);
++}
++pub fn resetHits() void {
++    hit_count.store(0, .monotonic);
++}
++/// With F1 on, a run that never took the copy is a failure to report, not a quiet pass.
++pub fn requireHits(on: bool) Error!void {
++    if (on and hits() == 0) return error.NeverDispatched;
++}
++
++pub fn Item(comptime Matrix: type) type {
++    return struct { mat: *Matrix, k: usize, n: usize };
++}
++
++pub const Report = struct { packed_count: usize, skipped: usize, bytes: usize };
++
++/// Packs a uint8 copy of each eligible matrix with `be` (the existing prepack kernel), originals untouched.
++/// `be`: `Buf`, `alloc(len) !Buf`, `free(Buf)`, `adopt(Buf) !void` (owner frees later; on error the caller frees),
++/// `prepack(halves, t, q, k, n) !void`, `sync() !void`. Pointers are published only after every launch finished and
++/// every buffer has an owner; on any error nothing is published and unowned buffers are freed.
++pub fn pack(comptime Matrix: type, be: anytype, list: []const Item(Matrix), int8_on: bool) !Report {
++    if (!int8_on) return error.NeedsInt8;
++    if (list.len > max_items) return error.TooMany;
++    const Buf = @TypeOf(be.*).Buf;
++    var bufs: [max_items]Buf = undefined;
++    var which: [max_items]usize = undefined;
++    var staged: usize = 0;
++    var owned: usize = 0;
++    var skipped: usize = 0;
++    errdefer for (bufs[owned..staged]) |b| be.free(b);
++    for (list, 0..) |it, i| {
++        if (it.mat.int8_pre != 0) return error.AlreadyPacked;
++        if (!eligible(it.mat.*, it.k, it.n)) {
++            skipped += 1;
++            continue;
++        }
++        const b = try be.alloc(copyBytes(it.k, it.n));
++        bufs[staged] = b;
++        which[staged] = i;
++        staged += 1;
++        try be.prepack(it.mat.halves, it.mat.trellis, b.ptr, it.k, it.n);
++    }
++    if (staged == 0) return error.NothingPacked;
++    try be.sync();
++    while (owned < staged) {
++        try be.adopt(bufs[owned]);
++        owned += 1;
++    }
++    var bytes: usize = 0;
++    for (bufs[0..staged], which[0..staged]) |b, i| {
++        list[i].mat.int8_pre = b.ptr;
++        bytes += copyBytes(list[i].k, list[i].n);
++    }
++    return .{ .packed_count = staged, .skipped = skipped, .bytes = bytes };
++}
+diff --git a/zig/src/hip/ops/exl3_int8.zig b/zig/src/hip/ops/exl3_int8.zig
+index e4c05dfd31..7e93494015 100644
+--- a/zig/src/hip/ops/exl3_int8.zig
++++ b/zig/src/hip/ops/exl3_int8.zig
+@@ -12,6 +12,7 @@ const Matrix = quant.exl3.Matrix;
+ const exl3_ops = @import("exl3.zig");
+ const w4a8_min_rows = exl3_ops.w4a8_min_rows;
+ const storedMatrix = exl3_ops.storedMatrix;
++const f1 = @import("exl3_f1.zig");
+ 
+ /// Rows from which a dense prompt GEMM decodes its trellis once into an int8 scratch instead of per 256-row tile.
+ pub const prepack_min_rows: usize = 512;
+@@ -238,7 +239,12 @@ pub fn denseHc(o: Ops, xq: u64, x_scale: u64, x_sum: u64, proj: Projection, m: u
+     defer o.arena.release(mark);
+     var mats = [1]w4a8.DenseMat{.{ .xq = 0, .x_scale = 0, .x_sum = 0, .t = 0, .stride_k = 0, .stride_nb = 0, .svh = 0, .y = 0, .y_kind = 0, .n = @intCast(proj.n) }};
+     const wide = try prepackNbMats(o, h.halves, &.{h}, &mats, proj.k, m);
+-    const b: B = if (wide) .{ .t = mats[0].t, .stride_k = mats[0].stride_k, .stride_nb = mats[0].stride_nb, .pre = true } else try weights(o, h, proj.k, proj.n, m);
++    const b: B = if (wide) .{ .t = mats[0].t, .stride_k = mats[0].stride_k, .stride_nb = mats[0].stride_nb, .pre = true } else if (f1.usable(o.prefill, o.window, m, h.int8_pre, proj.k, proj.n)) blk: {
++        // F1: the load-time uint8 copy for 17..511 prefill rows (dense_hc pre); decode and verify never get here
++        const st = f1.strides(h.packed_nb, proj.k, proj.n);
++        f1.recordHit();
++        break :blk .{ .t = h.int8_pre, .stride_k = st.stride_k, .stride_nb = st.stride_nb, .pre = true };
++    } else try weights(o, h, proj.k, proj.n, m);
+     const args: ptw1.DenseHcArgs = .{
+         .xq = xq,
+         .x_scale = x_scale,
+diff --git a/zig/src/hip/ops/ops.zig b/zig/src/hip/ops/ops.zig
+index 0bc09f9d4e..d5230d001e 100644
+--- a/zig/src/hip/ops/ops.zig
++++ b/zig/src/hip/ops/ops.zig
+@@ -15,6 +15,7 @@ const draw = @import("draw.zig");
+ const tp = @import("tp.zig");
+ pub const mamba = @import("mamba.zig");
+ pub const exl3 = @import("exl3.zig");
++pub const f1 = @import("exl3_f1.zig");
+ /// The DFlash2 drafter's ops (tap gathers, key ring, dynamic conv, block attention).
+ pub const draft = @import("draft.zig");
+ 
+-- 
+2.43.0
+

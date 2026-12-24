@@ -1,0 +1,25 @@
+From 816cb35f562b6b44661467e3f318b2631135da66 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 09:31:26 +0000
+Subject: [PATCH] hip_serve:spin-wait-on-draft-absorb-sync
+
+---
+ zig/src/hip_serve/draft/draft.zig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 0ef0b27f8e..bfcc053ac2 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -345,7 +345,7 @@ pub const Draft = struct {
+         const skip: usize = @intCast(span.start - start);
+         const l = d.layout;
+         // an earlier absorb's positions may still be going up from the pinned buffer
+-        if (d.queued) try d.e.stream.synchronize();
++        if (d.queued) try d.e.stream.synchronizeSpin();
+         const pos = std.mem.bytesAsSlice(i32, d.scalars.bytes[l.absorb..][0 .. 4 * span.n]);
+         try context.absorbPositions(span.start, @alignCast(pos));
+         d.queued = true;
+-- 
+2.43.0
+

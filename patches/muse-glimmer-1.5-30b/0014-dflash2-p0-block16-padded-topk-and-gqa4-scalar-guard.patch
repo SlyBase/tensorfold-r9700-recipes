@@ -1,0 +1,346 @@
+From 90d3fd4892cc8e7e9ca57d235f1893c3d54c4126 Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 00:46:24 +0000
+Subject: [PATCH] dflash2:p0-block16-padded-topk-and-gqa4-scalar-guard
+
+---
+ zig/kernels/hip/ops/draw.hpp            | 24 +++++++++---------
+ zig/src/hip/launches/draft.zig          | 26 ++++++++++++++++---
+ zig/src/hip/launches/draw.zig           | 10 ++++++--
+ zig/src/hip/ops/draw.zig                | 11 ++++++---
+ zig/src/hip/ops/ops.zig                 |  1 +
+ zig/src/hip_serve/draft/config.zig      |  4 +--
+ zig/src/hip_serve/draft/config_test.zig | 33 ++++++++++++++++++++++++-
+ zig/src/hip_serve/draft/draft.zig       |  2 +-
+ zig/src/hip_serve/draft/frame.zig       |  3 ++-
+ 9 files changed, 88 insertions(+), 26 deletions(-)
+
+diff --git a/zig/kernels/hip/ops/draw.hpp b/zig/kernels/hip/ops/draw.hpp
+index 34bac921f2..edf896dbdc 100644
+--- a/zig/kernels/hip/ops/draw.hpp
++++ b/zig/kernels/hip/ops/draw.hpp
+@@ -420,13 +420,13 @@ tf_topk_merge_tail(const uint16_t* tail_logits, int tail_n, int tail_offset, con
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(kThreads)
+-    tf_topk(const uint16_t* logits, int n, const int* ks, int stride, int* ids, uint16_t* values) {
++    tf_topk(const uint16_t* logits, int n, int row_stride, const int* ks, int stride, int* ids, uint16_t* values) {
+     const int r = blockIdx.x, k = ks[r];
+     if (k <= 0) return;
+-    const uint16_t* row = logits + static_cast<long long>(r) * n;
++    const uint16_t* row = logits + static_cast<long long>(r) * row_stride;
+     int* out_ids = ids + static_cast<long long>(r) * stride;
+     uint16_t* out_vals = values + static_cast<long long>(r) * stride;
+-    if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, out_ids, out_vals);
++    if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, out_ids, out_vals);
+     else topk_row<1>(row, n, k, out_ids, out_vals);
+ }
+ 
+@@ -442,9 +442,9 @@ __device__ __forceinline__ unsigned long long topk_umax(unsigned long long a, un
+     return a > b ? a : b;
+ }
+ 
+-__device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uint16_t* row, int n, long long i0,
++__device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uint16_t* row, int n, int row_stride, long long i0,
+                                                uint16_t (&bits)[8], bool (&ok)[8]) {
+-    if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
++    if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
+         topk_load<8>(row, i0, n, bits, ok);
+         return;
+     }
+@@ -457,14 +457,14 @@ __device__ __forceinline__ void topk_part_load(const uint16_t* logits, const uin
+ 
+ // Each part's best candidate into part_best[r * parts + p]; part 0 zeroes the row's candidate count.
+ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
+-    tf_topk_part(const uint16_t* logits, int n, const int* ks, unsigned long long* part_best, int* counts) {
++    tf_topk_part(const uint16_t* logits, int n, int row_stride, const int* ks, unsigned long long* part_best, int* counts) {
+     const int r = blockIdx.y;
+     if (ks[r] <= 0) return;
+     if (blockIdx.x == 0 && threadIdx.x == 0) counts[r] = 0;
+     const long long i0 = static_cast<long long>(blockIdx.x) * kTopPer + 8 * threadIdx.x;
+     uint16_t bits[8];
+     bool ok[8];
+-    topk_part_load(logits, logits + static_cast<long long>(r) * n, n, i0, bits, ok);
++    topk_part_load(logits, logits + static_cast<long long>(r) * row_stride, n, row_stride, i0, bits, ok);
+     unsigned long long b = 0ull;
+ #pragma unroll
+     for (int j = 0; j < 8; ++j)
+@@ -483,7 +483,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
+ 
+ // The k-th best of the row's part bests (wave 0), then every candidate at or above it appended to the row's list.
+ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
+-    tf_topk_filter(const uint16_t* logits, int n, const int* ks, const unsigned long long* part_best, int* counts,
++    tf_topk_filter(const uint16_t* logits, int n, int row_stride, const int* ks, const unsigned long long* part_best, int* counts,
+                    unsigned long long* cand_u, uint16_t* cand_b) {
+     const int r = blockIdx.y, k = ks[r], parts = gridDim.x;
+     if (k <= 0) return;
+@@ -515,7 +515,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
+     const long long i0 = static_cast<long long>(blockIdx.x) * kTopPer + 8 * threadIdx.x;
+     uint16_t bits[8];
+     bool ok[8];
+-    topk_part_load(logits, logits + static_cast<long long>(r) * n, n, i0, bits, ok);
++    topk_part_load(logits, logits + static_cast<long long>(r) * row_stride, n, row_stride, i0, bits, ok);
+ #pragma unroll
+     for (int j = 0; j < 8; ++j) {
+         if (!ok[j]) continue;
+@@ -532,7 +532,7 @@ extern "C" __global__ void __launch_bounds__(kTopPartThreads)
+ // Row r's ks[r] best of its candidates by rank, laid out as tf_topk lays them: the keys above the k-th by id, then the
+ // k-th key's lowest ids. Past kTopCap candidates (a row of ties) the row takes tf_topk's own pass instead.
+ extern "C" __global__ void __launch_bounds__(kThreads)
+-    tf_topk_join(const uint16_t* logits, int n, const int* ks, const int* counts, const unsigned long long* cand_u,
++    tf_topk_join(const uint16_t* logits, int n, int row_stride, const int* ks, const int* counts, const unsigned long long* cand_u,
+                  const uint16_t* cand_b, int stride, int* ids, uint16_t* values) {
+     const int r = blockIdx.x, k = ks[r];
+     if (k <= 0) return;
+@@ -540,8 +540,8 @@ extern "C" __global__ void __launch_bounds__(kThreads)
+     uint16_t* ov = values + static_cast<long long>(r) * stride;
+     const int m = counts[r];
+     if (m > kTopCap || m < k) {
+-        const uint16_t* row = logits + static_cast<long long>(r) * n;
+-        if (n % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, oi, ov);
++        const uint16_t* row = logits + static_cast<long long>(r) * row_stride;
++        if (n % 8 == 0 && row_stride % 8 == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) topk_row<8>(row, n, k, oi, ov);
+         else topk_row<1>(row, n, k, oi, ov);
+         return;
+     }
+diff --git a/zig/src/hip/launches/draft.zig b/zig/src/hip/launches/draft.zig
+index 5c1d4cc716..25f463baa3 100644
+--- a/zig/src/hip/launches/draft.zig
++++ b/zig/src/hip/launches/draft.zig
+@@ -22,8 +22,10 @@ pub const chunks = 9;
+ pub const q_tile = 16;
+ /// Max hidden width supported by `tf_draft_dyn_conv_rms` (LDS row buffer).
+ pub const dyn_conv_rms_max_d = 2048;
+-/// Query heads of one key head a partial block scores (draft.hip kGroup).
+-pub const head_group = 8;
++/// Query heads per KV head handled by the fused WMMA12 kernel (draft_fused.hpp kGqa=8); other GQA ratios take the scalar path.
++pub const wmma_gqa = 8;
++/// Back-compat alias for the fused WMMA12 GQA guard.
++pub const head_group = wmma_gqa;
+ /// The most rows a gather takes by value, and the most block rows a mask's bits reach.
+ pub const most_rows = 64;
+ pub const mask_rows = 32;
+@@ -331,7 +333,7 @@ pub fn dynConvRms(l: *const Launcher, x: u64, dyn: u64, base: u64, res: u64, nor
+ /// qkRope then attention in one gfx12 launch over bf16 q and k rows; false, nothing launched, where it does not fit.
+ pub fn attentionRope(l: *const Launcher, q: u64, k: u64, vb: u64, norms: [2]u64, pos: u64, theta: f32, eps: f32, mask: u64, segments: u64, at: Attention, p: Partials, out: u64, s: S) Error!bool {
+     if (!at.check(mask != 0)) return invalid("draft attention");
+-    if (!gfx12_arch or !l.fuse or at.heads / at.kv_heads != head_group or l.exl3.flags == 0 or at.block_rows > mask_rows) return false;
++    if (!gfx12_arch or !l.fuse or at.heads / at.kv_heads != wmma_gqa or l.exl3.flags == 0 or at.block_rows > mask_rows) return false;
+     if (at.rows * at.kv_heads > exl3.Fns.flags_cap or ((q | k | vb | p.o | out) & 15) != 0) return false;
+     var wa: Args = .{};
+     inline for (.{ q, k, vb, mask, segments }) |v| try wa.add(v);
+@@ -352,7 +354,7 @@ pub fn attention(l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segmen
+ pub fn attentionWith(kernel: enum { auto, scalar }, l: *const Launcher, q: u64, kb: u64, vb: u64, mask: u64, segments: u64, kind: c_int, at: Attention, p: Partials, out: u64, s: S) Error!void {
+     if (!at.check(mask != 0)) return invalid("draft attention");
+     const row_kv = at.rows * at.kv_heads;
+-    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == head_group and
++    if (kernel == .auto and gfx12_arch and l.fuse and (kind == 1 or kind == 2) and at.heads / at.kv_heads == wmma_gqa and
+         l.exl3.flags != 0 and row_kv <= exl3.Fns.flags_cap and ((q | kb | vb | p.o | out) & 15) == 0)
+     {
+         var wa: Args = .{};
+@@ -433,3 +435,19 @@ test "the mask rows refuse a block under 2 rows and a zero width" {
+     for ([_]usize{ 0, 1 }) |block| try std.testing.expect(!maskRowsFits(256, block));
+     try std.testing.expect(!maskRowsFits(0, 8));
+ }
++
++test "attention accepts Muse gqa=4 block=16 non-causal shape while keeping WMMA guard at gqa=8" {
++    const muse_at: Attention = .{
++        .rows = 16,
++        .block_rows = 16,
++        .heads = 32,
++        .kv_heads = 8,
++        .ring_rows = 2064,
++        .window = 2048,
++        .layer = 0,
++    };
++    try std.testing.expect(muse_at.check(false));
++    try std.testing.expect(muse_at.check(true));
++    try std.testing.expectEqual(@as(usize, 4), muse_at.heads / muse_at.kv_heads);
++    try std.testing.expect(muse_at.heads / muse_at.kv_heads != wmma_gqa);
++}
+diff --git a/zig/src/hip/launches/draw.zig b/zig/src/hip/launches/draw.zig
+index ac9b95b06f..458ca2e43a 100644
+--- a/zig/src/hip/launches/draw.zig
++++ b/zig/src/hip/launches/draw.zig
+@@ -93,11 +93,13 @@ pub fn tf_argmax_parts_masked(
+ }
+ 
+ /// Row r's ks[r] largest by (value desc, id asc) into ids and 16-bit values, `stride` apart; ks[r] = 0 skips the row.
+-pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, ks: CI, stride: c_int, ids: I, values: P, s: S) Error!void {
++pub fn tf_topk_rows(l: *const Launcher, logits: C, rows: c_int, n: c_int, row_stride: c_int, ks: CI, stride: c_int, ids: I, values: P, s: S) Error!void {
+     if (rows == 0) return;
++    if (n < 0 or row_stride < n) return util.invalid("topk row stride");
+     var a: Args = .{};
+     try a.add(ad(logits));
+     try a.add(n);
++    try a.add(row_stride);
+     try a.add(ad(ks));
+     try a.add(stride);
+     try a.add(ad(ids));
+@@ -136,11 +138,13 @@ pub fn tf_topk_merge_tail(
+ }
+ 
+ /// tf_topk_rows' picks in three launches: parts' bests, the candidates at or above their k-th, then the row's by rank.
+-pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts: c_int, ks: CI, stride: c_int, best: P, counts: I, cand_u: P, cand_b: P, ids: I, values: P, s: S) Error!void {
++pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, row_stride: c_int, parts: c_int, ks: CI, stride: c_int, best: P, counts: I, cand_u: P, cand_b: P, ids: I, values: P, s: S) Error!void {
+     if (rows == 0) return;
++    if (n < 0 or row_stride < n) return util.invalid("topk row stride");
+     var a: Args = .{};
+     try a.add(ad(logits));
+     try a.add(n);
++    try a.add(row_stride);
+     try a.add(ad(ks));
+     try a.add(ad(best));
+     try a.add(ad(counts));
+@@ -148,6 +152,7 @@ pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts
+     var b: Args = .{};
+     try b.add(ad(logits));
+     try b.add(n);
++    try b.add(row_stride);
+     try b.add(ad(ks));
+     try b.add(ad(best));
+     try b.add(ad(counts));
+@@ -157,6 +162,7 @@ pub fn tf_topk_parts(l: *const Launcher, logits: C, rows: c_int, n: c_int, parts
+     var c: Args = .{};
+     try c.add(ad(logits));
+     try c.add(n);
++    try c.add(row_stride);
+     try c.add(ad(ks));
+     try c.add(ad(counts));
+     try c.add(ad(cand_u));
+diff --git a/zig/src/hip/ops/draw.zig b/zig/src/hip/ops/draw.zig
+index a56ef35bda..43618197a0 100644
+--- a/zig/src/hip/ops/draw.zig
++++ b/zig/src/hip/ops/draw.zig
+@@ -53,7 +53,12 @@ pub fn tokenProb(o: Ops, logits: Tensor, rows: usize, n: usize, ids: u64, out: u
+ 
+ /// Each row's `ks[r]` largest by (value desc, id asc): ids (i32) and the values' 16-bit patterns, `stride` apart.
+ pub fn topkRows(o: Ops, logits: Tensor, rows: usize, n: usize, ks: u64, stride: usize, ids: u64, values: u64) Error!void {
+-    if (logits.kind == .f32) return error.BadShape;
++    return topkRowsStrided(o, logits, rows, n, n, ks, stride, ids, values);
++}
++
++/// `topkRows` where logits rows are `row_stride` elements apart (>= active vocab `n`, ignoring padded tail columns).
++pub fn topkRowsStrided(o: Ops, logits: Tensor, rows: usize, n: usize, row_stride: usize, ks: u64, stride: usize, ids: u64, values: u64) Error!void {
++    if (logits.kind == .f32 or row_stride < n) return error.BadShape;
+     // a wide row's candidates over the card, then their best by rank: the same picks in the same order
+     const parts = (n + top_part_values - 1) / top_part_values;
+     if (o.fused() and n >= 2 * top_part_values and stride <= top_max and parts <= top_parts) {
+@@ -61,9 +66,9 @@ pub fn topkRows(o: Ops, logits: Tensor, rows: usize, n: usize, ks: u64, stride:
+         const counts = try o.arena.of(i32, rows);
+         const cu = try o.arena.of(u64, rows * top_cap);
+         const cb = try o.arena.of(u16, rows * top_cap);
+-        return o.l.tf_topk_parts(p(logits.ptr), int(rows), int(n), int(parts), i(ks), int(stride), p(best), i(counts), p(cu), p(cb), i(ids), p(values), o.stream);
++        return o.l.tf_topk_parts(p(logits.ptr), int(rows), int(n), int(row_stride), int(parts), i(ks), int(stride), p(best), i(counts), p(cu), p(cb), i(ids), p(values), o.stream);
+     }
+-    try o.l.tf_topk_rows(p(logits.ptr), int(rows), int(n), i(ks), int(stride), i(ids), p(values), o.stream);
++    try o.l.tf_topk_rows(p(logits.ptr), int(rows), int(n), int(row_stride), i(ks), int(stride), i(ids), p(values), o.stream);
+ }
+ 
+ /// Merges `tail_n` tail logits at global ids `[tail_offset, tail_offset + tail_n)` into each row's top-k winners.
+diff --git a/zig/src/hip/ops/ops.zig b/zig/src/hip/ops/ops.zig
+index 0bc09f9d4e..5a0f453496 100644
+--- a/zig/src/hip/ops/ops.zig
++++ b/zig/src/hip/ops/ops.zig
+@@ -126,6 +126,7 @@ pub const Ops = struct {
+     pub const argmaxRows = draw.argmaxRows;
+     pub const argmaxRowsMasked = draw.argmaxRowsMasked;
+     pub const topkRows = draw.topkRows;
++    pub const topkRowsStrided = draw.topkRowsStrided;
+     pub const topkMergeTail = draw.topkMergeTail;
+     pub const tokenProb = draw.tokenProb;
+     pub const addWide = tp.addWide;
+diff --git a/zig/src/hip_serve/draft/config.zig b/zig/src/hip_serve/draft/config.zig
+index 1164a5ccd2..09c8fbe50f 100644
+--- a/zig/src/hip_serve/draft/config.zig
++++ b/zig/src/hip_serve/draft/config.zig
+@@ -138,9 +138,9 @@ pub const Config = struct {
+             .bool => |b| b,
+             else => return error.BadDraftConfig,
+         };
+-        // what the kernels fix: the head width, two-tap convolutions, a block of 8, the selector's top-k within a row
++        // what the kernels fix: the head width, two-tap convolutions, a block of 2..16, the selector's top-k within a row
+         const kernel = try int(d.object, "conv_kernel_size");
+-        if (c.head_dim != 128 or kernel != 2 or c.block != 8 or c.topk > max_top or c.mask >= c.vocab)
++        if (c.head_dim != 128 or kernel != 2 or c.block < 2 or c.block > 16 or c.topk > max_top or c.mask >= c.vocab)
+             return error.UnsupportedDraftConfig;
+         if (c.hidden != target.hidden or c.vocab != target.vocab or c.hidden % 256 != 0 or c.hidden % c.group != 0)
+             return error.UnsupportedDraftConfig;
+diff --git a/zig/src/hip_serve/draft/config_test.zig b/zig/src/hip_serve/draft/config_test.zig
+index 754bf8428f..6598fa2576 100644
+--- a/zig/src/hip_serve/draft/config_test.zig
++++ b/zig/src/hip_serve/draft/config_test.zig
+@@ -90,7 +90,8 @@ test "the ring holds the window and a whole block more" {
+ test "shapes the kernels do not run are refused" {
+     try refused(error.UnsupportedDraftConfig, "\"head_dim\": 128", "\"head_dim\": 64");
+     try refused(error.UnsupportedDraftConfig, "\"conv_kernel_size\": 2", "\"conv_kernel_size\": 3");
+-    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 16");
++    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 1");
++    try refused(error.UnsupportedDraftConfig, "\"block_size\": 8", "\"block_size\": 24");
+     try refused(error.UnsupportedDraftConfig, "\"selector_top_k\": 16", "\"selector_top_k\": 21");
+     try refused(error.UnsupportedDraftConfig, "\"mask_token_id\": 248070", "\"mask_token_id\": 248320");
+     try refused(error.UnsupportedDraftConfig, "\"conv_group_size\": 16", "\"conv_group_size\": 3");
+@@ -150,3 +151,33 @@ test "is_causal parses as the drafter's block mask; a non-boolean is refused" {
+     try std.testing.expect((try Config.parse(gpa, causal, q27)).causal);
+     try refused(error.BadDraftConfig, "\"head_dim\"", "\"is_causal\": 1, \"head_dim\"");
+ }
++
++test "block_size 16 and the Muse-Glimmer-1.5-30B DFlash2 config (gqa 4, non-causal) parse cleanly" {
++    const b16 = try edited("\"block_size\": 8", "\"block_size\": 16");
++    defer gpa.free(b16);
++    try std.testing.expectEqual(@as(usize, 16), (try Config.parse(gpa, b16, q27)).block);
++
++    const muse_target: config.Target = .{ .hidden = 6656, .layers = 52, .vocab = 202048 };
++    const muse =
++        \\{"dflash_config": {"block_size": 16, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 201818,
++        \\  "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [1, 13, 25, 37, 49]},
++        \\ "head_dim": 128, "hidden_size": 6656, "intermediate_size": 19968, "is_causal": false,
++        \\ "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8, "rms_norm_eps": 1e-05,
++        \\ "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "sliding_window": 2048,
++        \\ "vocab_size": 202048}
++    ;
++    const c = try Config.parse(gpa, muse, muse_target);
++    try std.testing.expectEqual(@as(usize, 16), c.block);
++    try std.testing.expectEqual(@as(usize, 6656), c.hidden);
++    try std.testing.expectEqual(@as(usize, 19968), c.intermediate);
++    try std.testing.expectEqual(@as(usize, 5), c.layers);
++    try std.testing.expectEqual(@as(usize, 32), c.heads);
++    try std.testing.expectEqual(@as(usize, 8), c.kv_heads);
++    try std.testing.expectEqual(@as(usize, 4), c.heads / c.kv_heads);
++    try std.testing.expectEqual(@as(usize, 202048), c.vocab);
++    try std.testing.expectEqual(@as(u32, 201818), c.mask);
++    try std.testing.expectEqual(@as(usize, 1664), c.dynamic());
++    try std.testing.expect(!c.causal);
++    try std.testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, c.tapLayers());
++    try std.testing.expect(c.ringRows() >= c.window + c.block);
++}
+diff --git a/zig/src/hip_serve/draft/draft.zig b/zig/src/hip_serve/draft/draft.zig
+index 0bb9f054d8..800f67f697 100644
+--- a/zig/src/hip_serve/draft/draft.zig
++++ b/zig/src/hip_serve/draft/draft.zig
+@@ -98,7 +98,7 @@ pub const Draft = struct {
+         var c = try config.Config.read(gpa, io, dir, e.shape);
+         c.causal = c.causal and e.causal;
+         if (!std.mem.eql(u32, c.tapLayers(), e.taps)) return error.TapsMismatch;
+-        if (e.head.n != c.vocab or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
++        if (c.vocab == 0 or e.head.n < c.vocab or (e.head.n != c.vocab and e.head.n % 128 != 0) or c.block - 1 > context.most_held) return error.UnsupportedDraftConfig;
+         const d = try gpa.create(Draft);
+         errdefer gpa.destroy(d);
+         d.* = .{
+diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
+index 1ec3348c66..08ce9ba6a1 100644
+--- a/zig/src/hip_serve/draft/frame.zig
++++ b/zig/src/hip_serve/draft/frame.zig
+@@ -283,7 +283,8 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+         }
+         const screened = if (net.screened) |f| try f(net.ctx, o, xk, k) else null;
+         const logits = screened orelse try o.project(xk, net.head, k, false);
+-        try o.topkRows(logits, k, net.head.n, dev + l.ks + 4 * r0, c.topk, oid, ovl);
++        const row_stride = if (screened != null) c.vocab else net.head.n;
++        try o.topkRowsStrided(logits, k, c.vocab, row_stride, dev + l.ks + 4 * r0, c.topk, oid, ovl);
+     }
+     const hp = (if (direct) try dops.projectInto(o, x, net.w.selector, rows, dev + l.hp) else null) orelse try o.project(x, net.w.selector, rows, false);
+     return .{ .top_ids = top_ids, .top_vals = top_vals, .hp = hp.ptr };
+-- 
+2.43.0
+

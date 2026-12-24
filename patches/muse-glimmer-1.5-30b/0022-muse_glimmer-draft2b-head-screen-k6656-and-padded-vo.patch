@@ -1,0 +1,468 @@
+From 2f9685c41c258101991318eb1e12de8fef8f464f Mon Sep 17 00:00:00 2001
+From: "q4s (a740-up)" <q4s@localhost>
+Date: Wed, 23 Dec 2026 06:04:46 +0000
+Subject: [PATCH] muse_glimmer:draft2b-head-screen-k6656-and-padded-vocab
+
+---
+ zig/kernels/hip/exl3/head_screen.hpp          |   2 +-
+ zig/kernels/hip/exl3/head_screen_draft2b.hpp  |  39 ++--
+ .../families/flashnext/hip/head_screen.zig    |   2 +-
+ zig/src/families/muse_glimmer/head_screen.zig | 193 ++++++++++++++++++
+ zig/src/families/muse_glimmer/hip.zig         |   2 +
+ zig/src/families/muse_glimmer/native.zig      |  29 ++-
+ zig/src/hip/launches/exl3_head_screen.zig     |  10 +-
+ zig/src/hip_serve/draft/frame.zig             |   2 +-
+ 8 files changed, 254 insertions(+), 25 deletions(-)
+ create mode 100644 zig/src/families/muse_glimmer/head_screen.zig
+
+diff --git a/zig/kernels/hip/exl3/head_screen.hpp b/zig/kernels/hip/exl3/head_screen.hpp
+index 4fed286ee8..47a4c8eca9 100644
+--- a/zig/kernels/hip/exl3/head_screen.hpp
++++ b/zig/kernels/hip/exl3/head_screen.hpp
+@@ -10,7 +10,7 @@
+ namespace tf_exl3 {
+ 
+ // Widest K the screen stages and the most rows a screen launch takes.
+-constexpr int kScreenMaxK = 4096;
++constexpr int kScreenMaxK = 6656;  // refine_m64 LDS is ~53.7 / 64 KiB at 6656; do not raise to 8192
+ constexpr int kScreenMaxRows = 64;
+ // Blocks a row a pick may hold, and the most column blocks it ranks.
+ constexpr int kScreenMaxHot = 64;
+diff --git a/zig/kernels/hip/exl3/head_screen_draft2b.hpp b/zig/kernels/hip/exl3/head_screen_draft2b.hpp
+index 2f75227c8d..1d667f4064 100644
+--- a/zig/kernels/hip/exl3/head_screen_draft2b.hpp
++++ b/zig/kernels/hip/exl3/head_screen_draft2b.hpp
+@@ -333,8 +333,8 @@ __device__ __forceinline__ uint32_t draft_wave_max32(uint32_t v) {
+ }
+ 
+ __device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restrict__ y, const int* __restrict__ list,
+-                                                       int vocab, int hot, int topk, int* __restrict__ out_ids,
+-                                                       uint16_t* __restrict__ out_vals) {
++                                                       int stride, int active_vocab, int hot, int topk,
++                                                       int* __restrict__ out_ids, uint16_t* __restrict__ out_vals) {
+     const int row = static_cast<int>(blockIdx.x);
+     const int tid = threadIdx.x;
+     const int wave = tid >> 5;
+@@ -361,7 +361,7 @@ __device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restric
+     }
+     lds_barrier();
+ 
+-    const uint16_t* yrow = y + static_cast<long long>(row) * vocab;
++    const uint16_t* yrow = y + static_cast<long long>(row) * stride;
+     uint32_t pks[16];
+ #pragma unroll
+     for (int i = 0; i < 16; ++i) pks[i] = 0u;
+@@ -373,10 +373,10 @@ __device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restric
+             const int base_id = blk * 128 + lane * 4;
+             const uint2 raw = *gl(reinterpret_cast<const uint2*>(yrow + base_id));
+             const uint32_t lbase = static_cast<uint32_t>(bidx * 128 + lane * 4);
+-            pks[bi * 4 + 0] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x & 0xffffu)) << 16) | (0xffffu - (lbase + 0u));
+-            pks[bi * 4 + 1] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x >> 16)) << 16) | (0xffffu - (lbase + 1u));
+-            pks[bi * 4 + 2] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y & 0xffffu)) << 16) | (0xffffu - (lbase + 2u));
+-            pks[bi * 4 + 3] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y >> 16)) << 16) | (0xffffu - (lbase + 3u));
++            if (base_id + 0 < active_vocab) pks[bi * 4 + 0] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x & 0xffffu)) << 16) | (0xffffu - (lbase + 0u));
++            if (base_id + 1 < active_vocab) pks[bi * 4 + 1] = (draft_bf16_ord16(static_cast<uint16_t>(raw.x >> 16)) << 16) | (0xffffu - (lbase + 1u));
++            if (base_id + 2 < active_vocab) pks[bi * 4 + 2] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y & 0xffffu)) << 16) | (0xffffu - (lbase + 2u));
++            if (base_id + 3 < active_vocab) pks[bi * 4 + 3] = (draft_bf16_ord16(static_cast<uint16_t>(raw.y >> 16)) << 16) | (0xffffu - (lbase + 3u));
+         }
+     }
+ 
+@@ -411,11 +411,16 @@ __device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restric
+             const uint32_t wbest = draft_wave_max32(best);
+             if (best == wbest && wbest != 0u) c[best_j] = 0u;
+             if (lane == 0) {
+-                const uint32_t lidx = 0xffffu - (wbest & 0xffffu);
+-                const int id = s_blk[lidx >> 7] * 128 + static_cast<int>(lidx & 127u);
+-                out_ids[row * topk + k] = id;
+-                const uint16_t ord = static_cast<uint16_t>(wbest >> 16);
+-                out_vals[row * topk + k] = (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
++                if (wbest == 0u) {
++                    out_ids[row * topk + k] = 0;
++                    out_vals[row * topk + k] = 0xff80u;
++                } else {
++                    const uint32_t lidx = 0xffffu - (wbest & 0xffffu);
++                    const int id = s_blk[lidx >> 7] * 128 + static_cast<int>(lidx & 127u);
++                    out_ids[row * topk + k] = id;
++                    const uint16_t ord = static_cast<uint16_t>(wbest >> 16);
++                    out_vals[row * topk + k] = (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
++                }
+             }
+         }
+     }
+@@ -424,11 +429,13 @@ __device__ __forceinline__ void screen_draft_topk_body(const uint16_t* __restric
+ }  // namespace tf_exl3
+ 
+ extern "C" __global__ void __launch_bounds__(256)
+-tf_exl3_head_screen_draft_topk(const uint16_t* __restrict__ y, const int* __restrict__ list, int vocab, int hot,
+-                               int topk, int* __restrict__ out_ids, uint16_t* __restrict__ out_vals) {
++tf_exl3_head_screen_draft_topk(const uint16_t* __restrict__ y, const int* __restrict__ list, int stride,
++                               int active_vocab, int hot, int topk, int* __restrict__ out_ids,
++                               uint16_t* __restrict__ out_vals) {
+ #if TF_DEVICE_WMMA_GFX12
+-    tf_exl3::screen_draft_topk_body(y, list, vocab, hot, topk, out_ids, out_vals);
++    tf_exl3::screen_draft_topk_body(y, list, stride, active_vocab, hot, topk, out_ids, out_vals);
+ #else
+-    (void)y; (void)list; (void)vocab; (void)hot; (void)topk; (void)out_ids; (void)out_vals; __builtin_trap();
++    (void)y; (void)list; (void)stride; (void)active_vocab; (void)hot; (void)topk; (void)out_ids; (void)out_vals;
++    __builtin_trap();
+ #endif
+ }
+diff --git a/zig/src/families/flashnext/hip/head_screen.zig b/zig/src/families/flashnext/hip/head_screen.zig
+index d84a21d1bc..9e637283b5 100644
+--- a/zig/src/families/flashnext/hip/head_screen.zig
++++ b/zig/src/families/flashnext/hip/head_screen.zig
+@@ -370,6 +370,6 @@ pub fn screenedDraftTopk(o: Ops, m: *const model.Model, mixed: Tensor, rows: usi
+         const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
+         try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, d2.list + r0 * draft_hot * 4, part * draft_hot, h.mul24, o.stream);
+     }
+-    try sl.draftTopk(o.l, y_ptr, d2.list, rows, n, draft_hot, topk, out_ids, out_vals, o.stream);
++    try sl.draftTopk(o.l, y_ptr, d2.list, rows, n, n, draft_hot, topk, out_ids, out_vals, o.stream);
+     return true;
+ }
+diff --git a/zig/src/families/muse_glimmer/head_screen.zig b/zig/src/families/muse_glimmer/head_screen.zig
+new file mode 100644
+index 0000000000..a3413f6304
+--- /dev/null
++++ b/zig/src/families/muse_glimmer/head_screen.zig
+@@ -0,0 +1,193 @@
++//! Draft2b-only 2-bit LM-head screen for Muse-Glimmer DFlash2 (no 1 GiB exact-screen planes).
++const std = @import("std");
++const hip = @import("hip");
++
++const exl3 = hip.launches.exl3;
++const sl = exl3.mm16.screen;
++const Ops = hip.ops.Ops;
++const Tensor = hip.ops.Tensor;
++const Projection = hip.ops.Projection;
++
++pub const hot: usize = 32;
++pub const draft_hot: usize = 4;
++
++fn storedHead(h: anytype, k: usize, n: usize) exl3.Trellis {
++    if (h.packed_nb) {
++        const sk: usize = 8 * 4 * @as(usize, h.halves);
++        return .{ .words = h.trellis, .halves = h.halves, .stride_k = sk, .stride_nb = (k / 16) * sk };
++    }
++    return exl3.stored(h.trellis, h.halves, n);
++}
++
++/// Persistent 2-bit drafter plane bytes (codes + scales; excludes exact 4b/6b screen planes).
++pub fn draft2bPlaneBytes(k: usize, n: usize) usize {
++    return sl.code2Bytes(k, n) + sl.scaleBytes(k, n);
++}
++
++/// Total VRAM held by Draft2b including bmax and block-pick scratch.
++pub fn draft2bTotalBytes(k: usize, n: usize) usize {
++    return draft2bPlaneBytes(k, n) + sl.most_rows_2b * (n / 128) * 4 + sl.most_rows_2b * hot * 4;
++}
++
++/// Fast 2-bit drafter-only head screen with separate padded row stride `n` and `active_vocab`.
++pub const Draft2b = struct {
++    codes: hip.DeviceBuffer,
++    scales: hip.DeviceBuffer,
++    bmax: hip.DeviceBuffer,
++    list: hip.DeviceBuffer,
++    k: usize,
++    n: usize,
++    active_vocab: usize,
++
++    pub fn attach(
++        gpa: std.mem.Allocator,
++        d: *const hip.Runtime,
++        l: *const hip.Launcher,
++        stream: hip.Stream,
++        head: Projection,
++        active_vocab: usize,
++    ) !?Draft2b {
++        const h = head.exl3 orelse return null;
++        const k: usize = head.k;
++        const n: usize = head.n;
++        if (!l.dense.wmma12 or l.exl3.flags == 0 or h.experts != 1 or head.partial or !sl.fits(k, n)) return null;
++        if (active_vocab == 0 or active_vocab > n) return null;
++        if (!h.mul24 and std.mem.indexOfScalar(u32, &exl3.mm16.widths, h.halves) == null) return null;
++        if (h.mul24 and hip.launches.exl3_mul24.widthIdx(h.halves) == null) return null;
++
++        var codes = try hip.DeviceBuffer.alloc(d, sl.code2Bytes(k, n));
++        errdefer codes.free();
++        try codes.fill8(0);
++        var scales = try hip.DeviceBuffer.alloc(d, sl.scaleBytes(k, n));
++        errdefer scales.free();
++        try scales.fill8(0);
++
++        const eye = try gpa.alloc(u16, k * k);
++        defer gpa.free(eye);
++        @memset(eye, 0);
++        for (0..k) |i| eye[i * k + i] = 0x3c00;
++        var x = try hip.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(eye));
++        defer x.free();
++        var w = try hip.DeviceBuffer.alloc(d, 128 * n * 4);
++        defer w.free();
++
++        const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = 0, .n = n };
++        try sl.build2bEx(l, x.base(), w.base(), one, codes.base(), scales.base(), k, h.mul24, stream.handle);
++        try stream.synchronize();
++
++        var bmax = try hip.DeviceBuffer.alloc(d, sl.most_rows_2b * (n / 128) * 4);
++        errdefer bmax.free();
++        var list = try hip.DeviceBuffer.alloc(d, sl.most_rows_2b * hot * 4);
++        errdefer list.free();
++
++        return .{
++            .codes = codes,
++            .scales = scales,
++            .bmax = bmax,
++            .list = list,
++            .k = k,
++            .n = n,
++            .active_vocab = active_vocab,
++        };
++    }
++
++    pub fn deinit(sc: *Draft2b) void {
++        sc.list.free();
++        sc.bmax.free();
++        sc.scales.free();
++        sc.codes.free();
++        sc.* = undefined;
++    }
++
++    pub fn bytes(sc: *const Draft2b) usize {
++        return sc.codes.len + sc.scales.len + sc.bmax.len + sc.list.len;
++    }
++
++    /// Screened drafter logits [rows, head.n] (padded tail masked by topkRowsStrided using `active_vocab`).
++    pub fn screenedDraft(sc: *const Draft2b, o: Ops, head: Projection, mixed: Tensor, rows: usize) !?Tensor {
++        if (!sl.takes2b(rows, sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill) return null;
++        const h = head.exl3 orelse return null;
++        const k = sc.k;
++        const n = sc.n;
++        const y: Tensor = .{ .ptr = try o.arena.take(rows * n * 2), .kind = .bf16 };
++        const mark_at = o.arena.mark();
++        defer o.arena.release(mark_at);
++        const xh = try o.arena.take(rows * k * 2);
++        try exl3.rotIn(o.l, mixed.ptr, @backingInt(mixed.kind), h.suh, xh, rows, k, o.stream);
++        try sl.screen2b(o.l, .{
++            .xh = xh,
++            .codes = sc.codes.base(),
++            .scales = sc.scales.base(),
++            .y = y.ptr,
++            .bmax = sc.bmax.base(),
++            .y_kind = 2,
++            .m = @intCast(rows),
++            .k = @intCast(k),
++            .n = @intCast(n),
++        }, o.stream);
++        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, hot, o.stream);
++        var r0: usize = 0;
++        while (r0 < rows) : (r0 += 16) {
++            const part = @min(16, rows - r0);
++            const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y.ptr + r0 * n * 2, .n = n };
++            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * hot * 4, part * hot, h.mul24, o.stream);
++        }
++        return y;
++    }
++
++    /// Fast 2-bit screen + exact rescore of `draft_hot` blocks + 1-launch top-k masking padded vocab >= `active_vocab`.
++    pub fn screenedDraftTopk(
++        sc: *const Draft2b,
++        o: Ops,
++        head: Projection,
++        mixed: Tensor,
++        rows: usize,
++        topk: usize,
++        out_ids: u64,
++        out_vals: u64,
++    ) !bool {
++        if (!sl.takes2b(rows, sc.k, sc.n) or mixed.kind != .bf16 or !o.fused() or o.prefill or topk == 0 or topk > 32) return false;
++        const h = head.exl3 orelse return false;
++        const k = sc.k;
++        const n = sc.n;
++        const mark_at = o.arena.mark();
++        defer o.arena.release(mark_at);
++        const y_ptr = try o.arena.take(rows * n * 2);
++        const xh = try o.arena.take(rows * k * 2);
++        try exl3.rotIn(o.l, mixed.ptr, @backingInt(mixed.kind), h.suh, xh, rows, k, o.stream);
++        try sl.screen2b(o.l, .{
++            .xh = xh,
++            .codes = sc.codes.base(),
++            .scales = sc.scales.base(),
++            .y = 0,
++            .bmax = sc.bmax.base(),
++            .y_kind = 2,
++            .m = @intCast(rows),
++            .k = @intCast(k),
++            .n = @intCast(n),
++        }, o.stream);
++        try sl.pick(o.l, sc.bmax.base(), sc.list.base(), rows, n / 128, draft_hot, o.stream);
++        var r0: usize = 0;
++        while (r0 < rows) : (r0 += 16) {
++            const part = @min(16, rows - r0);
++            const one: exl3.mm16.Member = .{ .suh = h.suh, .t = storedHead(h, k, n), .svh = h.svh, .y = y_ptr + r0 * n * 2, .n = n };
++            try sl.projectEx(o.l, xh + r0 * k * 2, one, 2, part, k, sc.list.base() + r0 * draft_hot * 4, part * draft_hot, h.mul24, o.stream);
++        }
++        try sl.draftTopk(o.l, y_ptr, sc.list.base(), rows, n, sc.active_vocab, draft_hot, topk, out_ids, out_vals, o.stream);
++        return true;
++    }
++};
++
++test "Draft2b sizing fits Muse 6656x202112 at ~341 MiB without 1 GiB exact planes" {
++    const k: usize = 6656;
++    const n: usize = 202112;
++    try std.testing.expect(sl.fits(k, n));
++    try std.testing.expect(sl.takes2b(15, k, n));
++    try std.testing.expect(sl.takes2b(16, k, n));
++    try std.testing.expect(exl3.mm16.sliceFits(k, 1));
++    try std.testing.expect(!sl.fits(8192, n));
++    try std.testing.expectEqual(@as(usize, 336314368), sl.code2Bytes(k, n));
++    try std.testing.expectEqual(@as(usize, 21019648), sl.scaleBytes(k, n));
++    try std.testing.expectEqual(@as(usize, 357334016), draft2bPlaneBytes(k, n));
++    try std.testing.expectEqual(@as(usize, 357334016 + 32 * 1579 * 4 + 32 * 32 * 4), draft2bTotalBytes(k, n));
++}
+diff --git a/zig/src/families/muse_glimmer/hip.zig b/zig/src/families/muse_glimmer/hip.zig
+index f5aa7be525..1de6893b9b 100644
+--- a/zig/src/families/muse_glimmer/hip.zig
++++ b/zig/src/families/muse_glimmer/hip.zig
+@@ -5,6 +5,7 @@ pub const load = @import("load.zig");
+ pub const forward = @import("forward.zig");
+ pub const prefill_plan = @import("prefill_plan.zig");
+ pub const taps = @import("taps.zig");
++pub const head_screen = @import("head_screen.zig");
+ pub const native = @import("native.zig");
+ 
+ test {
+@@ -13,6 +14,7 @@ test {
+     _ = forward;
+     _ = prefill_plan;
+     _ = taps;
++    _ = head_screen;
+     _ = native;
+     _ = @import("config_test.zig");
+ }
+diff --git a/zig/src/families/muse_glimmer/native.zig b/zig/src/families/muse_glimmer/native.zig
+index ac8e188b1c..eacdcbab31 100644
+--- a/zig/src/families/muse_glimmer/native.zig
++++ b/zig/src/families/muse_glimmer/native.zig
+@@ -11,6 +11,7 @@ const load = @import("load.zig");
+ const fwd = @import("forward.zig");
+ const prefill_plan = @import("prefill_plan.zig");
+ const taps_mod = @import("taps.zig");
++const head_screen_mod = @import("head_screen.zig");
+ 
+ const Allocator = std.mem.Allocator;
+ const Config = config.Config;
+@@ -90,6 +91,7 @@ const Engine = struct {
+     device_index: i32 = 0,
+     tap_ring: ?taps_mod.TapRing = null,
+     tap_rows: usize = 0,
++    draft2b: ?head_screen_mod.Draft2b = null,
+     draft: ?*serve.draft.Draft = null,
+     draft_active: bool = false,
+     active_pos: usize = 0,
+@@ -100,6 +102,7 @@ const Engine = struct {
+ 
+     fn deinit(e: *Engine) void {
+         if (e.draft) |d| d.deinit();
++        if (e.draft2b) |*sc| sc.deinit();
+         if (e.tap_ring) |*tr| tr.deinit();
+         e.tokens_by_handle.deinit(e.gpa);
+         e.tok_buf.free();
+@@ -140,6 +143,18 @@ const Engine = struct {
+         };
+     }
+ 
++    fn screenedHeadForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize) anyerror!?hip.ops.Tensor {
++        const e = of(ctx);
++        const sc = if (e.draft2b) |*s| s else return null;
++        return sc.screenedDraft(o, e.weights.lm_head, x, rows);
++    }
++
++    fn screenedTopkForDraft(ctx: *anyopaque, o: hip.ops.Ops, x: hip.ops.Tensor, rows: usize, topk: usize, oid: u64, ovl: u64) anyerror!bool {
++        const e = of(ctx);
++        const sc = if (e.draft2b) |*s| s else return false;
++        return sc.screenedDraftTopk(o, e.weights.lm_head, x, rows, topk, oid, ovl);
++    }
++
+     fn runIdsOpts(
+         e: *Engine,
+         ids: []const u32,
+@@ -510,6 +525,16 @@ pub fn open(
+     errdefer e.deinit();
+ 
+     if (drafter_dir) |ddir| {
++        if (dev.policy.choices().head_screen == .on) {
++            e.draft2b = try head_screen_mod.Draft2b.attach(gpa, &e.driver, &e.lib, e.stream, e.weights.lm_head, cfg.vocab);
++            if (e.draft2b) |sc| {
++                std.log.info("muse_glimmer: draft2b head screen attached ({d:.1} MiB, stride={d}, active_vocab={d})", .{
++                    @as(f64, @floatFromInt(sc.bytes())) / (1 << 20),
++                    sc.n,
++                    sc.active_vocab,
++                });
++            }
++        }
+         const embed_proj: hip.ops.Projection = .{
+             .n = @intCast(cfg.vocab),
+             .k = @intCast(cfg.hidden),
+@@ -522,8 +547,8 @@ pub fn open(
+             .stream = e.stream,
+             .embed = embed_proj,
+             .head = e.weights.lm_head,
+-            .screened_head = null,
+-            .screened_topk = null,
++            .screened_head = if (e.draft2b != null) Engine.screenedHeadForDraft else null,
++            .screened_topk = if (e.draft2b != null) Engine.screenedTopkForDraft else null,
+             .act = .bf16,
+             .shape = .{ .hidden = cfg.hidden, .layers = cfg.layers, .vocab = cfg.vocab },
+             .taps = &default_taps,
+diff --git a/zig/src/hip/launches/exl3_head_screen.zig b/zig/src/hip/launches/exl3_head_screen.zig
+index 9398ff8bec..49f0fde9cb 100644
+--- a/zig/src/hip/launches/exl3_head_screen.zig
++++ b/zig/src/hip/launches/exl3_head_screen.zig
+@@ -14,7 +14,7 @@ const dim = util.dim;
+ const invalid = util.invalid;
+ 
+ /// Widest K, most rows a screen launch takes, most blocks a row's pick holds, and most blocks a pick ranks.
+-pub const most_k: usize = 4096;
++pub const most_k: usize = 6656;
+ pub const most_rows: usize = 64;
+ /// Most rows the drafter's 2-bit screen and its pick take in one launch (gfx12 WMMA past 4 rows).
+ pub const most_rows_2b: usize = 32;
+@@ -441,18 +441,20 @@ test "exl3 head screen: argument structs match the kernel layouts and Qwen4's he
+     try std.testing.expectEqual(@as(usize, 5 * 8 + 4 * 4), @sizeOf(Screen2bArgs));
+     try std.testing.expect(fits(2048, 248320) and takes(8, 2048, 248320) and !takes(8, 1152, 1024) and takes(4, 1152, 1024));
+     try std.testing.expect(takes2b(32, 2048, 248320) and !takes2b(33, 2048, 248320) and takes2b(8, 1152, 1024));
++    try std.testing.expect(fits(6656, 202112) and takes2b(16, 6656, 202112) and !fits(6656 + 128, 1024));
+     try std.testing.expect(!fits(2048, 248320 + 64) and !fits(8192, 1024) and !fits(2048, 128 * 2049));
+     try std.testing.expectEqual(@as(usize, 2048 / 32 * 248320 * 16), code4Bytes(2048, 248320));
+     try std.testing.expectEqual(@as(usize, 2048 / 64 * 248320 * 16), code2Bytes(2048, 248320));
+ }
+ 
+ /// Fast 1-launch top-k over the `hot` exact-rescored BF16 blocks from `list` (rows <= 32, hot <= 32, topk <= 32).
+-pub fn draftTopk(l: *const Launcher, y: u64, list: u64, rows: usize, vocab: usize, hot: usize, topk: usize, out_ids: u64, out_vals: u64, s: S) Error!void {
+-    if (!l.dense.wmma12 or rows == 0 or hot == 0 or hot > 32 or topk == 0 or topk > 32) return invalid("exl3 draft_topk");
++pub fn draftTopk(l: *const Launcher, y: u64, list: u64, rows: usize, stride: usize, active_vocab: usize, hot: usize, topk: usize, out_ids: u64, out_vals: u64, s: S) Error!void {
++    if (!l.dense.wmma12 or rows == 0 or hot == 0 or hot > 32 or topk == 0 or topk > 32 or stride == 0 or active_vocab == 0 or active_vocab > stride) return invalid("exl3 draft_topk");
+     var args: Args = .{};
+     try args.add(y);
+     try args.add(list);
+-    try args.add(@as(c_int, @intCast(vocab)));
++    try args.add(@as(c_int, @intCast(stride)));
++    try args.add(@as(c_int, @intCast(active_vocab)));
+     try args.add(@as(c_int, @intCast(hot)));
+     try args.add(@as(c_int, @intCast(topk)));
+     try args.add(out_ids);
+diff --git a/zig/src/hip_serve/draft/frame.zig b/zig/src/hip_serve/draft/frame.zig
+index 08ce9ba6a1..2d8de5fa7b 100644
+--- a/zig/src/hip_serve/draft/frame.zig
++++ b/zig/src/hip_serve/draft/frame.zig
+@@ -283,7 +283,7 @@ pub fn forward(o: Ops, net: Net, l: Layout, dev: u64, streams: usize, block: usi
+         }
+         const screened = if (net.screened) |f| try f(net.ctx, o, xk, k) else null;
+         const logits = screened orelse try o.project(xk, net.head, k, false);
+-        const row_stride = if (screened != null) c.vocab else net.head.n;
++        const row_stride = net.head.n;
+         try o.topkRowsStrided(logits, k, c.vocab, row_stride, dev + l.ks + 4 * r0, c.topk, oid, ovl);
+     }
+     const hp = (if (direct) try dops.projectInto(o, x, net.w.selector, rows, dev + l.hp) else null) orelse try o.project(x, net.w.selector, rows, false);
+-- 
+2.43.0
+
